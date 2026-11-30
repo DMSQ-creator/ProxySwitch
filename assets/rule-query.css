@@ -1,0 +1,21 @@
+.rule-query > summary { color: var(--text-main); cursor: pointer; font-weight: 600; }
+.rule-query[open] > summary { margin-bottom: 14px; }
+.rule-query .input-action { margin-top: 10px; }
+.rule-query-result { margin-top: 16px; overflow-wrap: anywhere; }
+.rule-query-host { font-size: 16px; }
+.rule-query-route { margin-top: 10px; font-weight: 600; color: var(--text-main); }
+.rule-query-route.proxy { color: var(--primary); }
+.rule-query-route.direct { color: var(--success); }
+.rule-query-notice { margin-top: 10px; color: var(--warning); }
+.rule-query-chain { padding: 0; margin: 14px 0; list-style: none; display: grid; gap: 7px; }
+.rule-query-chain li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 9px; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.rule-query-chain code { overflow-wrap: anywhere; font-size: 12px; }
+.rule-query-source { font-size: 13px; }
+.rule-query-state { margin-left: auto; color: var(--text-sub); font-size: 12px; }
+.rule-query-winner { background: var(--primary-light); }
+.rule-query-winner .rule-query-state { color: var(--primary); font-weight: 600; }
+.rule-query-shadowed { color: var(--text-sub); }
+.rule-query-chain a { font-size: 12px; }
+.rule-group-filter { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+.rule-group-filter select { width: auto; min-width: 130px; max-width: 100%; }
+.rule-group-filter .help-text { flex: 1; min-width: 160px; }

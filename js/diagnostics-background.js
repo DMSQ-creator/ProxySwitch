@@ -6,7 +6,7 @@
   const UI_KEY = 'diagnosticUiState';
   const RULE_UNDO_KEY = 'diagnosticRuleUndo';
   const AUTO_UI_KEY = 'diagnosticAutoUiState';
-  const CONFIG_KEYS = ['userRules', 'userWhitelist', 'gfwDomains', 'tempRules', 'serverList', 'activeServerId'];
+  const CONFIG_KEYS = ['userRules', 'userWhitelist', 'gfwDomains', 'tempRules', 'serverList', 'activeServerId', 'proxyFallbackDirect'];
   const ALARM = 'proxyswitch-diagnostics';
   const CAPTURE_MS = 60000;
   const RETENTION_MS = 30 * 60000;
@@ -19,6 +19,8 @@
     let session = null;
     let trial = null;
     let ruleUndo = null;
+    let sourceRevision = 0;
+    let manualMainRequestId = null;
     let resetPending = false;
     let digestInput = null;
     let digestResult = null;
@@ -32,6 +34,7 @@
     let flushTimer = null;
     let configSignature = '';
     let prepared = routing.prepare({});
+    const conflictDetails = new Map();
     let mutation = Promise.resolve();
     let hydrated = false;
     const earlyEvents = [];
@@ -263,15 +266,20 @@
       }
       if (!observing(details)) return;
       if (kind === 'start') {
-        if (details.type === 'main_frame' && host !== session.hostname) {
-          halt('navigation'); schedulePersist(); return;
+        if (details.type === 'main_frame') {
+          sourceRevision++;
+          if (host !== session.hostname || !session.awaitingMain && manualMainRequestId !== details.requestId) {
+            halt('navigation'); schedulePersist(); return;
+          }
+          session.awaitingMain = false;
+          manualMainRequestId = details.requestId;
         }
         if (active.size >= MAX_REQUESTS && !active.has(details.requestId)) {
           session.dropped++; schedulePersist(); return;
         }
         if (!rows.has(host)) {
           if (rows.size >= MAX_DOMAINS) { session.dropped++; schedulePersist(); return; }
-          rows.set(host, { host, count: 0, completed: 0, failed: 0, httpErrors: 0, pending: 0, types: [], lastStatus: null, error: null });
+          rows.set(host, { host, count: 0, completed: 0, failed: 0, httpErrors: 0, pending: 0, unconfirmed: 0, types: [], lastStatus: null, error: null, lastResult: null, lastResultAt: null, lastHttpErrorStatus: null });
         }
         const oldHost = active.get(details.requestId);
         if (oldHost && rows.has(oldHost)) rows.get(oldHost).pending = Math.max(0, rows.get(oldHost).pending - 1);
@@ -288,19 +296,26 @@
         if (typeof details.statusCode === 'number') row.lastStatus = details.statusCode;
         if (typeof details.statusCode === 'number' && details.statusCode >= 400 && !httpErrorRequests.has(details.requestId)) {
           row.httpErrors++;
+          row.lastHttpErrorStatus = details.statusCode;
+          row.lastResult = 'http_error'; row.lastResultAt = now();
           httpErrorRequests.add(details.requestId);
         }
         if (kind === 'done' || kind === 'error' || kind === 'redirect') {
           row.pending = Math.max(0, row.pending - 1);
           active.delete(details.requestId);
-          httpErrorRequests.delete(details.requestId);
+          const httpError = httpErrorRequests.delete(details.requestId);
           if (kind === 'error') {
-            row.failed++;
-            // Chrome network error codes only, never arbitrary error text containing URLs.
-            row.error = /^net::ERR_[A-Z0-9_]+$/.test(details.error || '') ? details.error : 'request_failed';
+            if (details.error === 'net::ERR_ABORTED') row.unconfirmed++;
+            else {
+              row.failed++;
+              // Chrome network error codes only, never arbitrary error text containing URLs.
+              row.error = /^net::ERR_[A-Z0-9_]+$/.test(details.error || '') ? details.error : 'request_failed';
+            }
           } else {
             row.completed++;
           }
+          row.lastResult = kind === 'error' ? details.error === 'net::ERR_ABORTED' ? 'unconfirmed' : 'network_error' : httpError ? 'http_error' : typeof details.statusCode === 'number' && details.statusCode >= 100 && details.statusCode < 400 ? 'success' : 'unconfirmed';
+          row.lastResultAt = now();
         }
       }
       session.updatedAt = now();
@@ -338,8 +353,17 @@
     async function configuration() {
       const config = await read(CONFIG_KEYS);
       const signature = JSON.stringify(CONFIG_KEYS.slice(0, 4).map(key => config[key] || []));
-      if (signature !== configSignature) { prepared = routing.prepare(config); configSignature = signature; }
+      if (signature !== configSignature) { prepared = routing.prepare(config); configSignature = signature; conflictDetails.clear(); }
       return config;
+    }
+    function describeConflicts(host, direction, exists) {
+      if (!exists || !routing.findConflicts) return [];
+      const key = direction + ':' + host;
+      if (!conflictDetails.has(key)) {
+        if (conflictDetails.size >= MAX_DOMAINS * 2) conflictDetails.delete(conflictDetails.keys().next().value);
+        conflictDetails.set(key, routing.findConflicts(host, prepared, direction, { limit: 3 }));
+      }
+      return conflictDetails.get(key);
     }
     async function proxy() { return call(chrome.proxy.settings, 'get', [{}], 'proxy_failed'); }
     async function checkedTab(tabId) {
@@ -405,11 +429,16 @@
       if (!mainHost && Number.isInteger(tabId)) {
         try { mainHost = (await checkedTab(tabId)).hostname; } catch (_) { /* Empty view for restricted tabs. */ }
       }
+      const viewAvailable = !!(ruleUndo && ((session && (ruleUndo.viewSessionId || ruleUndo.sessionId) === session.id &&
+        ruleUndo.tabId === session.tabId && (!ruleUndo.hostname || ruleUndo.hostname === session.hostname) && !session.closed && session.stopReason !== 'navigation') ||
+        (ruleUndo.context === 'auto' && !automaticEnabled() && !session && (!ruleUndo.hostname || ruleUndo.hostname === mainHost))));
       return {
         session: session ? { ...session } : null,
         trial: trial ? { ...trial, hosts: [...trial.hosts] } : null,
         ruleUndo: ruleUndo ? {
           id: ruleUndo.id, actionId: ruleUndo.actionId, sessionId: ruleUndo.sessionId,
+          viewSessionId: ruleUndo.viewSessionId || ruleUndo.sessionId, hostname: ruleUndo.hostname,
+          viewAvailable,
           tabId: ruleUndo.tabId, hosts: [...ruleUndo.hosts], direction: ruleUndo.direction,
           expiresAt: ruleUndo.expiresAt, pendingApply: ruleUndo.pendingApply,
           undone: ruleUndo.undone, canUndo: !ruleUndo.undone && !!ruleUndo.hosts.length && undoMatches,
@@ -418,22 +447,27 @@
         ...(automatic ? { autoCapture: automatic.status() } : {}),
         mode,
         permission: hasPermission,
-        rows: Array.from(rows.values(), row => ({
-          ...row, types: [...row.types], ...route(row.host),
-          stale: session && session.auto ? !!row.stale : !!(session && session.rulesChanged),
-          conflict: routing.conflict(row.host, prepared, 'proxy') || routing.conflict(row.host, prepared, 'direct'),
-          conflictProxy: routing.conflict(row.host, prepared, 'proxy'),
-          conflictDirect: routing.conflict(row.host, prepared, 'direct'),
-        })),
+        rows: Array.from(rows.values(), row => {
+          const conflictProxy = routing.conflict(row.host, prepared, 'proxy');
+          const conflictDirect = routing.conflict(row.host, prepared, 'direct');
+          return {
+            ...row, types: [...row.types], ...route(row.host),
+            stale: session && session.auto ? !!row.stale : !!(session && session.rulesChanged),
+            conflict: conflictProxy || conflictDirect, conflictProxy, conflictDirect,
+            conflictsProxy: describeConflicts(row.host, 'proxy', conflictProxy),
+            conflictsDirect: describeConflicts(row.host, 'direct', conflictDirect),
+          };
+        }),
         main: mainHost ? { host: mainHost, ...route(mainHost) } : null,
         hasServer: !!((config.serverList || []).length),
       };
     }
-    async function round(tabId, id) {
+    async function round(tabId, id, preserveReceipt = false) {
       const { hostname } = await checkedTab(tabId);
       const stamp = now();
-      if (!id) await clearRuleUndo();
-      session = { id: id || uuid(), tabId, hostname, startedAt: stamp, captureUntil: stamp + CAPTURE_MS, updatedAt: stamp, dropped: 0 };
+      if (!id && !preserveReceipt) await clearRuleUndo();
+      session = { id: id || uuid(), tabId, hostname, startedAt: stamp, captureUntil: stamp + CAPTURE_MS, updatedAt: stamp, dropped: 0, awaitingMain: true };
+      manualMainRequestId = null;
       rows.clear(); active.clear(); httpErrorRequests.clear();
       await remove(['diagnosticUiState']);
       await persist();
@@ -501,7 +535,7 @@
         if (target.hostname !== session.hostname) fail('session_conflict');
         requireSession(message.sessionId);
         const candidate = {
-          id: uuid(), actionId: message.actionId, sessionId: session.id, tabId: session.tabId,
+          id: uuid(), actionId: message.actionId, sessionId: session.id, viewSessionId: session.id, tabId: session.tabId, hostname: session.hostname,
           direction: message.direction, hosts: additions, requestedHosts: hosts,
           afterDigest, expiresAt: now() + RULE_UNDO_MS, pendingApply: true, undone: false,
           ...(session.auto ? { context: 'auto' } : {}),
@@ -531,6 +565,7 @@
         const key = ruleKey(ruleUndo.direction);
         if (config[key] !== undefined && !Array.isArray(config[key])) fail('rule_undo_conflict');
         if (ruleUndo.invalidated || await rulesDigest(config[key]) !== ruleUndo.afterDigest) fail('rule_undo_conflict');
+        requireRuleUndo(message.undoId);
         const added = new Set(ruleUndo.hosts);
         const rules = (config[key] || []).filter(host => !added.has(host));
         const candidate = { ...ruleUndo, afterDigest: await rulesDigest(rules), pendingApply: true, undone: true };
@@ -587,18 +622,52 @@
           break;
         }
         case 'PS_DIAG_START': {
+          const revision = sourceRevision;
+          if (message.sessionId) requireSession(message.sessionId);
           if (!(await permission())) fail('permission_required');
-          await checkedTab(message.tabId);
+          const target = await checkedTab(message.tabId);
+          if (message.sessionId && revision !== sourceRevision) fail('session_conflict');
+          if (message.sessionId) {
+            requireSession(message.sessionId);
+            if (session.tabId !== message.tabId || session.hostname !== target.hostname) fail('session_conflict');
+          }
           if (trial) fail('trial_conflict');
           if (ruleUndo && ruleUndo.pendingApply) fail('rule_application_pending');
+          const verifying = !!message.undoId;
+          if (verifying) {
+            requireRuleUndo(message.undoId);
+            if (!message.sessionId || ruleUndo.undone || ruleUndo.tabId !== message.tabId ||
+                (ruleUndo.viewSessionId || ruleUndo.sessionId) !== message.sessionId ||
+                ruleUndo.hostname !== target.hostname || session.stopReason === 'navigation' || session.closed) fail('session_conflict');
+          }
           if (automaticEnabled()) {
-            await automatic.reset(message.tabId);
-            adoptAutomatic(message.tabId);
+            const fresh = await automatic.reset(message.tabId, message.sessionId);
+            adoptAutomatic(message.tabId, fresh.session.id);
+            requireSession(fresh.session.id);
+            if (session.hostname !== target.hostname) fail('session_conflict');
+            if (verifying) {
+              requireRuleUndo(message.undoId);
+              ruleUndo = { ...ruleUndo, viewSessionId: session.id };
+              await write({ [RULE_UNDO_KEY]: ruleUndo });
+              requireSession(fresh.session.id);
+              if (sourceRevision !== revision) {
+                ruleUndo = { ...ruleUndo, viewSessionId: message.sessionId };
+                await write({ [RULE_UNDO_KEY]: ruleUndo });
+                fail('session_conflict');
+              }
+            }
             await reload(message.tabId);
             break;
           }
           if (session && session.tabId !== message.tabId && !message.replace) fail('session_conflict');
-          await round(message.tabId);
+          await round(message.tabId, undefined, verifying);
+          if (verifying) {
+            requireRuleUndo(message.undoId);
+            if (session.hostname !== target.hostname || sourceRevision !== revision) fail('session_conflict');
+            ruleUndo = { ...ruleUndo, viewSessionId: session.id };
+            await write({ [RULE_UNDO_KEY]: ruleUndo });
+            if (sourceRevision !== revision) { halt('navigation'); await persist(); fail('session_conflict'); }
+          }
           await reload(message.tabId);
           break;
         }
@@ -612,7 +681,7 @@
           if (ruleUndo && ruleUndo.pendingApply) fail('rule_application_pending');
           if (session.auto && automatic) {
             const tabId = session.tabId;
-            if (ruleUndo && ruleUndo.sessionId === session.id) await clearRuleUndo();
+            if (ruleUndo && (ruleUndo.viewSessionId || ruleUndo.sessionId) === session.id) await clearRuleUndo();
             requireSession(message.sessionId);
             await automatic.clear(tabId, message.sessionId);
             adoptAutomatic(tabId);
@@ -703,10 +772,11 @@
       if (session && !session.auto && session.tabId === tabId) { halt('closed'); await persist(); }
     }).catch(report));
     chrome.tabs.onUpdated.addListener((tabId, change) => {
+      if (session && session.tabId === tabId && (change.url || change.status === 'loading')) sourceRevision++;
       if (!change.url) return;
       serialize(async () => {
         await ready;
-        if (session && !session.auto && session.tabId === tabId && hostOf(change.url) !== session.hostname) { halt('navigation'); await persist(); }
+        if (session && !session.auto && session.tabId === tabId && (hostOf(change.url) !== session.hostname || session.rulesChanged)) { halt('navigation'); await persist(); }
       }).catch(report);
     });
     if (chrome.permissions.onAdded) chrome.permissions.onAdded.addListener(() => serialize(async () => { await ready; await permission(); }).catch(report));
@@ -784,6 +854,7 @@
           startedAt: saved.session.startedAt, captureUntil: Math.max(0, saved.session.captureUntil),
           updatedAt: Number.isFinite(saved.session.updatedAt) ? saved.session.updatedAt : saved.session.startedAt,
           dropped: Number(saved.session.dropped) || 0,
+          awaitingMain: saved.session.awaitingMain === true,
           ...(saved.session.closed === true ? { closed: true } : {}),
           ...(saved.session.rulesChanged === true ? { rulesChanged: true } : {}),
           ...(['manual', 'navigation', 'closed', 'expired', 'permission_revoked', 'reload_failed', 'rules_changed'].includes(saved.session.stopReason) ? { stopReason: saved.session.stopReason } : {}),
@@ -794,8 +865,12 @@
             failed: Number(row.failed) || 0,
             httpErrors: Number.isInteger(row.httpErrors) && row.httpErrors >= 0 ? row.httpErrors : (row.lastStatus >= 400 ? 1 : 0),
             pending: Number(row.pending) || 0,
+            unconfirmed: Number.isInteger(row.unconfirmed) && row.unconfirmed >= 0 ? row.unconfirmed : 0,
             types: Array.isArray(row.types) ? row.types.filter(type => /^[a-z_]{1,30}$/.test(type)).slice(0, 20) : [],
             lastStatus: typeof row.lastStatus === 'number' ? row.lastStatus : null,
+            lastResult: ['success', 'http_error', 'network_error', 'unconfirmed'].includes(row.lastResult) ? row.lastResult : null,
+            lastResultAt: Number.isFinite(row.lastResultAt) && row.lastResultAt >= saved.session.startedAt && row.lastResultAt <= now() ? row.lastResultAt : null,
+            lastHttpErrorStatus: Number.isInteger(row.lastHttpErrorStatus) && row.lastHttpErrorStatus >= 400 && row.lastHttpErrorStatus <= 599 ? row.lastHttpErrorStatus : null,
             error: /^net::ERR_[A-Z0-9_]+$/.test(row.error || '') ? row.error : null,
           });
         }
@@ -814,8 +889,10 @@
         } : null;
       if (savedTrial && !trial) { await remove([TRIAL_KEY]); await refreshProxy(); }
       const savedUndo = data[RULE_UNDO_KEY];
-      if (savedUndo && validActionId(savedUndo.id) && validActionId(savedUndo.actionId) &&
-          ((session && savedUndo.sessionId === session.id && savedUndo.tabId === session.tabId) ||
+      if (savedUndo && validActionId(savedUndo.id) && validActionId(savedUndo.actionId) && validActionId(savedUndo.sessionId) &&
+          (savedUndo.viewSessionId === undefined || validActionId(savedUndo.viewSessionId)) &&
+          (savedUndo.hostname === undefined || typeof savedUndo.hostname === 'string' && !!savedUndo.hostname && routing.hostname(savedUndo.hostname) === savedUndo.hostname) &&
+          ((session && (savedUndo.viewSessionId || savedUndo.sessionId) === session.id && savedUndo.tabId === session.tabId) ||
            (savedUndo.context === 'auto' && validActionId(savedUndo.sessionId) && Number.isInteger(savedUndo.tabId) && savedUndo.tabId >= 0)) &&
           ['proxy', 'direct'].includes(savedUndo.direction) && Number.isFinite(savedUndo.expiresAt) &&
           savedUndo.expiresAt > now() && savedUndo.expiresAt <= now() + RULE_UNDO_MS &&
@@ -830,6 +907,8 @@
           typeof savedUndo.pendingApply === 'boolean' && typeof savedUndo.undone === 'boolean') {
         ruleUndo = {
           id: savedUndo.id, actionId: savedUndo.actionId, sessionId: savedUndo.sessionId, tabId: savedUndo.tabId,
+          viewSessionId: validActionId(savedUndo.viewSessionId) ? savedUndo.viewSessionId : savedUndo.sessionId,
+          ...(routing.hostname(savedUndo.hostname) === savedUndo.hostname && savedUndo.hostname ? { hostname: savedUndo.hostname } : session && session.tabId === savedUndo.tabId ? { hostname: session.hostname } : {}),
           direction: savedUndo.direction, hosts: [...savedUndo.hosts], requestedHosts: [...savedUndo.requestedHosts],
           afterDigest: savedUndo.afterDigest, expiresAt: savedUndo.expiresAt,
           pendingApply: savedUndo.pendingApply, undone: savedUndo.undone,

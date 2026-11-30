@@ -81,6 +81,25 @@ test('known credentials and preferences have bounded types without logging their
   }
 });
 
+test('fallback policy and local-only setup/test preferences use validated serialized saves', async () => {
+  const f = fixture({ serverSetupPending: true });
+  const items = { proxyFallbackDirect: false, serverSetupPending: false, latencyTestUrl: 'https://test.example/check' };
+  await f.store.save(items, f.expected(Object.keys(items)));
+  assert.equal(f.data.proxyFallbackDirect, false);
+  assert.equal(f.data.serverSetupPending, false);
+  assert.equal(f.data.latencyTestUrl, 'https://test.example/check');
+  await f.store.save({ latencyTestUrl: '' }, f.expected(['latencyTestUrl']));
+  assert.equal(f.data.latencyTestUrl, '');
+  for (const [key, value] of [['proxyFallbackDirect', 'false'], ['proxyFallbackDirect', null],
+    ['serverSetupPending', true], ['latencyTestUrl', 'http://test.example/'],
+    ['latencyTestUrl', 'https://user:password@test.example/'], ['latencyTestUrl', 'https://test.example/#token'],
+    ['latencyTestUrl', 'not a URL']]) {
+    await assert.rejects(f.store.save({ [key]: value }, f.expected([key])), { code: 'invalid_configuration' });
+  }
+  await assert.rejects(f.store.save({ proxyFallbackDirect: true }, { proxyFallbackDirect: { exists: false } }), { code: 'config_changed' });
+  assert.equal(f.data.proxyFallbackDirect, false);
+});
+
 test('empty server lists and active IDs are valid, while invalid IDs and malformed rules are rejected', async () => {
   const f = fixture();
   await f.store.save({ serverList: [], activeServerId: '', tempRules: ['temporary.example'], gfwlistUrl: 'https://partially-typed' },
@@ -101,6 +120,26 @@ test('subscription metadata and all required optimistic-baseline fields are chec
     f.expected(['gfwDomains', 'ruleCount'])), { code: 'invalid_configuration' });
   await f.store.save({ gfwDomains: ['site.example'], ruleCount: 1, lastUpdate: '2026-10-13' }, f.expected(['gfwDomains', 'ruleCount', 'lastUpdate']));
   assert.equal(f.data.ruleCount, 1);
+});
+
+test('automatic subscription preferences are bounded and require the saved source under the same lease', async () => {
+  const f = fixture({ gfwlistUrl: 'https://source.example/list' });
+  const items = { gfwAutoUpdate: true, gfwUpdateIntervalHours: 24 };
+  await assert.rejects(f.store.save(items, f.expected(Object.keys(items))), { code: 'invalid_configuration', field: 'gfwlistUrl' });
+  await f.store.save(items, f.expected([...Object.keys(items), 'gfwlistUrl']));
+  assert.equal(f.data.gfwAutoUpdate, true);
+  for (const [key, value] of [['gfwAutoUpdate', 'true'], ['gfwUpdateIntervalHours', 0], ['gfwUpdateIntervalHours', '24'], ['gfwUpdateIntervalHours', 25], ['gfwAutoUpdateStatus', { result: 'updated' }]]) {
+    await assert.rejects(f.store.save({ [key]: value }, f.expected([key])), { code: 'invalid_configuration' });
+  }
+  const before = f.expected(['gfwAutoUpdate', 'gfwlistUrl']);
+  f.data.gfwlistUrl = 'https://new-source.example/list';
+  await assert.rejects(f.store.save({ gfwAutoUpdate: true }, before), { code: 'config_changed', field: 'gfwlistUrl' });
+  for (const source of ['', 'not a URL', 'file:///list', 'https://user:secret@source.example/list']) {
+    f.data.gfwlistUrl = source;
+    await assert.rejects(f.store.save({ gfwAutoUpdate: true }, f.expected(['gfwAutoUpdate', 'gfwlistUrl'])), { code: 'invalid_configuration', field: 'gfwlistUrl' });
+  }
+  await f.store.save({ gfwAutoUpdate: false, gfwUpdateIntervalHours: 168 }, f.expected(['gfwAutoUpdate', 'gfwUpdateIntervalHours']));
+  assert.equal(f.data.gfwAutoUpdate, false, 'disabling remains possible with a missing or invalid source');
 });
 
 test('a cloud-style mutation holds its lease from reading until its delayed commit; stale UI saves wait then reject', async () => {
@@ -200,4 +239,37 @@ test('read timeouts safely release the queue and a late read cannot dispatch an 
   await tick();
   assert.deepEqual(f.data.userRules, ['latest.example']);
   assert.equal(f.state.writes.length, 1);
+});
+
+test('explicit annotations use exact CAS baselines and never replace a newer note', async () => {
+  const f = fixture();
+  const first = { version: 1, entries: [{ type: 'userRules', rule: 'old.example', note: 'First note', group: 'Work' }] };
+  const baseline = f.expected(['ruleAnnotations', 'userRules', 'userWhitelist', 'tempRules']);
+  await f.store.save({ ruleAnnotations: first }, baseline);
+  assert.deepEqual(f.data.ruleAnnotations, first);
+  await assert.rejects(f.store.save({ ruleAnnotations: { version: 1, entries: [] } }, baseline), { code: 'config_changed' });
+  assert.deepEqual(f.data.ruleAnnotations, first);
+  await assert.rejects(f.store.save({ ruleAnnotations: { version: 1, entries: [{ ...first.entries[0], note: 'x'.repeat(301) }] } },
+    f.expected(['ruleAnnotations'])), { code: 'invalid_annotations' });
+  assert.equal(f.state.writes.length, 1);
+});
+
+test('rule dependency baselines protect note edits from simultaneous rule deletion', async () => {
+  const f = fixture();
+  const expected = f.expected(['ruleAnnotations', 'userRules', 'userWhitelist', 'tempRules']);
+  f.data.userRules = [];
+  await assert.rejects(f.store.save({ ruleAnnotations: { version: 1, entries: [{ type: 'userRules', rule: 'old.example', note: 'draft', group: '' }] } }, expected), { code: 'config_changed' });
+  assert.equal(f.data.ruleAnnotations, undefined);
+});
+
+test('last-good subscription snapshots commit atomically with the list and reject stale replacements', async () => {
+  const f = fixture({ gfwDomains: ['old.example'], ruleCount: 1, lastUpdate: 'before', gfwlistUrl: 'https://rules.example/list' });
+  const snapshot = { version: 1, domains: ['old.example'], url: f.data.gfwlistUrl, lastUpdate: 'before', createdAt: 100 };
+  const expected = f.expected(['gfwDomains', 'ruleCount', 'lastUpdate', 'gfwlistUrl', 'gfwPrevious']);
+  await f.store.save({ gfwDomains: ['new.example'], ruleCount: 1, lastUpdate: 'after', gfwPrevious: snapshot }, expected);
+  assert.deepEqual(f.data.gfwPrevious, snapshot);
+  assert.deepEqual(f.data.gfwDomains, ['new.example']);
+  assert.equal(f.state.writes.length, 1);
+  await assert.rejects(f.store.save({ gfwPrevious: null }, { gfwPrevious: { exists: false } }), { code: 'config_changed' });
+  await assert.rejects(f.store.save({ gfwPrevious: { ...snapshot, domains: [] } }, f.expected(['gfwPrevious'])), { code: 'invalid_configuration' });
 });

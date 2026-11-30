@@ -718,9 +718,27 @@ test('explicit direct WebSocket rules keep priority and opposite-rule guards are
   w.requestUrl('wss://hatch.metaaivm.com/v1/noise');
   const row = (await w.get()).state.rows[0];
   assert.equal(row.route, 'direct'); assert.equal(row.source, 'whitelist'); assert.equal(row.rule, 'metaaivm.com');
+  assert.deepEqual(copy(row.conflictsProxy), [{ rule: 'metaaivm.com', source: 'whitelist', relation: 'parent' }]);
   const result = await w.send({ type: 'PS_DIAG_APPLY', sessionId: state.session.id, hosts: ['hatch.metaaivm.com'], direction: 'proxy' });
   assert.equal(result.error, 'rule_conflict'); assert.equal(result.state.trial, null); assert.equal(w.refreshes(), 0);
   assert.deepEqual(w.data.userWhitelist, ['metaaivm.com']);
+});
+
+test('refresh verification is bound to the displayed source and never changes routing', async () => {
+  const w = await worker({ automatic: true });
+  await w.send({ type: 'PS_DIAG_AUTO_ENABLE', tabId: 1, consent: true });
+  w.request('challenge.example');
+  const before = (await w.get()).state;
+  const wrong = await w.send({ type: 'PS_DIAG_START', tabId: 2, sessionId: before.session.id });
+  assert.equal(wrong.success, false);
+  const refreshed = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: before.session.id });
+  assert.equal(refreshed.success, true);
+  assert.notEqual(refreshed.state.session.id, before.session.id);
+  assert.equal(w.refreshes(), 0);
+  assert.deepEqual(w.data.userRules, ['site.example']);
+  const stale = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: before.session.id });
+  assert.equal(stale.success, false);
+  assert.equal(stale.error, 'session_not_found');
 });
 
 const addRules = (w, sessionId, hosts = ['challenge.example'], direction = 'proxy', actionId = 'action-1') =>
@@ -1138,7 +1156,7 @@ test('undo receipt stores a bounded delta and SHA-256 digest, not original rule 
   assert.ok(Object.values(receipt).some(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)), 'receipt stores SHA-256');
   assert.doesNotMatch(JSON.stringify(receipt), /original-private|forged-private|secret|https:|beforeRules|requestHeaders|frames|cookies|token/i);
   assert.deepEqual(copy(receipt.hosts), ['challenge.example']);
-  assert.deepEqual(Object.keys(saved.state.ruleUndo).sort(), ['actionId', 'canUndo', 'direction', 'expiresAt', 'hosts', 'id', 'pendingApply', 'sessionId', 'tabId', 'undone'].sort());
+  assert.deepEqual(Object.keys(saved.state.ruleUndo).sort(), ['actionId', 'canUndo', 'direction', 'expiresAt', 'hostname', 'hosts', 'id', 'pendingApply', 'sessionId', 'tabId', 'undone', 'viewAvailable', 'viewSessionId'].sort());
 });
 
 test('poisoned persisted undo private fields are discarded while a valid delta remains usable', async () => {
@@ -1276,7 +1294,7 @@ test('digest rejection cannot commit rules or cache a permanently failed retry',
 test('receipt hydration rejects mismatched sessions and tabs without rolling back formal rules', async () => {
   const first = await observedWorker();
   await addRules(first.w, first.sessionId); await first.w.flush();
-  for (const patch of [{ sessionId: 'other-session' }, { tabId: 2 }]) {
+  for (const patch of [{ viewSessionId: 'other-session' }, { sessionId: '' }, { tabId: 2 }]) {
     const data = copy(first.w.data);
     Object.assign(data.diagnosticRuleUndo, patch);
     const restarted = await worker({ data });
@@ -1713,4 +1731,140 @@ test('automatic selection cache is bounded, session-only and removed at its page
   w.request('site.example', 'navigation', 'main_frame');
   await w.flush(); await w.tick();
   assert.equal(w.sessionData.diagnosticAutoUiState, undefined);
+});
+
+test('manual refresh verification keeps the original safe delta and deadline through a new capture and worker restart', async () => {
+  const { w, sessionId } = await observedWorker();
+  const added = await addRules(w, sessionId);
+  const receipt = copy(added.state.ruleUndo);
+  w.advance(60000);
+  const verified = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId, undoId: receipt.id });
+  assert.equal(verified.success, true);
+  assert.notEqual(verified.state.session.id, sessionId);
+  assert.equal(verified.state.ruleUndo.sessionId, sessionId, 'original action identity stays fixed');
+  assert.equal(verified.state.ruleUndo.viewSessionId, verified.state.session.id);
+  assert.equal(verified.state.ruleUndo.expiresAt, receipt.expiresAt);
+  assert.equal(verified.state.ruleUndo.viewAvailable, true);
+  w.request('site.example', 'verified-main', 'main_frame'); w.done('site.example', 'verified-main');
+  w.request('challenge.example', 'verified-resource'); w.done('challenge.example', 'verified-resource');
+  await w.flush();
+  const restarted = await worker({ data: w.data, time: 160000 });
+  const current = (await restarted.get()).state;
+  assert.equal(current.ruleUndo.id, receipt.id); assert.equal(current.ruleUndo.canUndo, true);
+  assert.equal(current.ruleUndo.viewSessionId, current.session.id);
+  assert.equal((await undoRules(restarted, receipt.id)).success, true);
+  assert.deepEqual(restarted.data.userRules, ['site.example']);
+});
+
+test('automatic refresh and actual main-frame events keep Undo, while an unrelated same-site navigation does not inherit it', async () => {
+  const w = await worker({ automatic: true });
+  await w.send({ type: 'PS_DIAG_AUTO_ENABLE', tabId: 1, consent: true });
+  w.request('site.example', 'initial-main', 'main_frame'); w.done('site.example', 'initial-main');
+  w.request('challenge.example', 'initial-resource');
+  const before = (await w.get()).state;
+  const added = await addRules(w, before.session.id);
+  const verified = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: before.session.id, undoId: added.state.ruleUndo.id });
+  assert.equal(verified.success, true);
+  w.request('site.example', 'verified-main', 'main_frame'); w.done('site.example', 'verified-main');
+  w.chrome.tabs.onUpdated.emit(1, { status: 'loading', url: 'https://site.example/' });
+  w.chrome.tabs.onUpdated.emit(1, { status: 'complete' });
+  let state = (await w.get()).state;
+  assert.equal(state.session.id, verified.state.session.id);
+  assert.equal(state.ruleUndo.viewSessionId, state.session.id); assert.equal(state.ruleUndo.viewAvailable, true);
+  w.request('site.example', 'unrelated-main', 'main_frame'); w.done('site.example', 'unrelated-main');
+  state = (await w.get()).state;
+  assert.notEqual(state.session.id, verified.state.session.id);
+  assert.equal(state.ruleUndo.viewAvailable, false);
+  const late = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: state.session.id, undoId: added.state.ruleUndo.id });
+  assert.equal(late.success, false); assert.equal(late.error, 'session_conflict');
+  assert.deepEqual(w.data.userRules, ['site.example', 'challenge.example']);
+});
+
+test('verified Undo remains fenced against later rule edits and keeps its original expiry', async () => {
+  for (const automatic of [false, true]) {
+    const w = await worker({ automatic });
+    if (automatic) await w.send({ type: 'PS_DIAG_AUTO_ENABLE', tabId: 1, consent: true });
+    else await w.start();
+    w.request('challenge.example');
+    const before = (await w.get()).state;
+    const added = await addRules(w, before.session.id);
+    const first = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: before.session.id, undoId: added.state.ruleUndo.id });
+    assert.equal(first.success, true);
+    await new Promise(resolve => w.chrome.storage.local.set({ userRules: ['site.example', 'challenge.example', 'later.example'] }, resolve));
+    assert.equal((await w.get()).state.ruleUndo.canUndo, false);
+    assert.equal((await undoRules(w, added.state.ruleUndo.id)).error, 'rule_undo_conflict');
+    assert.deepEqual(w.data.userRules, ['site.example', 'challenge.example', 'later.example']);
+    w.advance(600001);
+    assert.equal((await w.get()).state.ruleUndo, null);
+    assert.equal((await undoRules(w, added.state.ruleUndo.id)).error, 'rule_undo_not_found');
+  }
+});
+
+test('refresh verification rejects source navigation during a delayed permission lookup', async () => {
+  const { w, sessionId } = await observedWorker();
+  const added = await addRules(w, sessionId);
+  w.hold('permission');
+  const verifying = w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId, undoId: added.state.ruleUndo.id });
+  await w.tick();
+  assert.equal(w.held.length, 1);
+  w.tabs.get(1).url = 'https://site.example/unrelated-page';
+  w.chrome.tabs.onUpdated.emit(1, { url: 'https://site.example/unrelated-page' });
+  w.release();
+  const result = await verifying;
+  assert.equal(result.success, false); assert.equal(result.error, 'session_conflict');
+  assert.equal(w.reloads.length, 1);
+  assert.equal((await w.get()).state.ruleUndo.viewAvailable, false);
+});
+
+test('latest result distinguishes later success from cumulative failures for mixed HTTP requests without storing resources', async () => {
+  for (const automatic of [false, true]) {
+    const w = await worker({ automatic });
+    if (automatic) await w.send({ type: 'PS_DIAG_AUTO_ENABLE', tabId: 1, consent: true });
+    else await w.start();
+    w.request('challenge.example', 'error'); w.done('challenge.example', 'error', 503);
+    w.request('challenge.example', 'retry'); w.done('challenge.example', 'retry', 200);
+    let row = (await w.get()).state.rows[0];
+    assert.equal(row.lastResult, 'success'); assert.equal(row.lastResultAt, 100000);
+    assert.equal(row.httpErrors, 1); assert.equal(row.lastHttpErrorStatus, 503); assert.equal(row.completed, 2);
+    w.request('challenge.example', 'network'); w.error('challenge.example', 'net::ERR_TIMED_OUT', 'network');
+    row = (await w.get()).state.rows[0];
+    assert.equal(row.lastResult, 'network_error'); assert.equal(row.failed, 1); assert.equal(row.httpErrors, 1);
+    w.request('challenge.example', 'retry-two'); w.done('challenge.example', 'retry-two', 200);
+    row = (await w.get()).state.rows[0];
+    assert.equal(row.lastResult, 'success'); assert.equal(row.failed, 1); assert.equal(row.httpErrors, 1);
+    assert.equal(row.count, 4);
+    w.request('challenge.example', 'new-http-error');
+    w.headersUrl('https://challenge.example/private-path?secret=x', 'new-http-error', 503);
+    row = (await w.get()).state.rows[0];
+    assert.equal(row.lastResult, 'http_error', 'a newly observed failure cannot leave an old later-success label');
+    assert.equal(row.httpErrors, 2);
+    w.request('challenge.example', 'cancelled'); w.error('challenge.example', 'net::ERR_ABORTED', 'cancelled');
+    row = (await w.get()).state.rows[0];
+    assert.equal(row.lastResult, 'unconfirmed'); assert.equal(row.failed, 1); assert.equal(row.unconfirmed, 1);
+    assert.equal(row.error, 'net::ERR_TIMED_OUT', 'cancellation cannot hide an earlier network failure');
+    assert.doesNotMatch(JSON.stringify(row), /private-path|secret|https?:|requestId|documentUrl/);
+  }
+});
+
+test('clear after explicit automatic verification removes the migrated quick undo receipt', async () => {
+  const w = await worker({ automatic: true });
+  await w.send({ type: 'PS_DIAG_AUTO_ENABLE', tabId: 1, consent: true });
+  w.request('challenge.example'); const before = (await w.get()).state;
+  const added = await addRules(w, before.session.id);
+  const verified = await w.send({ type: 'PS_DIAG_START', tabId: 1, sessionId: before.session.id, undoId: added.state.ruleUndo.id });
+  const cleared = await w.send({ type: 'PS_DIAG_CLEAR', sessionId: verified.state.session.id, tabId: 1 });
+  assert.equal(cleared.success, true); assert.equal(cleared.state.ruleUndo, null);
+  assert.deepEqual(w.data.userRules, ['site.example', 'challenge.example']);
+});
+
+test('Undo rechecks its original deadline after a delayed rule-list read', async () => {
+  const { w, sessionId } = await observedWorker();
+  const added = await addRules(w, sessionId);
+  w.hold('get', keys => keys.includes('userRules'));
+  const undoing = undoRules(w, added.state.ruleUndo.id);
+  await w.tick(); assert.equal(w.held.length, 1);
+  w.advance(600001); w.release();
+  const result = await undoing;
+  assert.equal(result.success, false); assert.equal(result.error, 'rule_undo_not_found');
+  assert.deepEqual(w.data.userRules, ['site.example', 'challenge.example']);
 });

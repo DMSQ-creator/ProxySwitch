@@ -506,6 +506,16 @@ function assertRouting(popup, locale, detailKey) {
   }
 }
 
+function assertRuleManagementTarget(popup, type, rule) {
+  assert.equal(popup.stats.tabs.length, 1);
+  const target = new URL(popup.stats.tabs[0].url);
+  assert.equal(target.protocol, 'chrome-extension:');
+  assert.equal(target.pathname, '/html/options.html');
+  assert.equal(target.hash, '#rules');
+  assert.equal(target.searchParams.get('ruleType'), type);
+  assert.equal(target.searchParams.get('rule'), rule);
+}
+
 function assertRouteVisual(popup, iconKey) {
   const heading = popup.element('domainHeading');
   assert.ok(heading, 'the route icon, hostname and info control share a single compact heading');
@@ -849,7 +859,7 @@ test('inherited proxy rules open management instead of deleting a shared parent'
       assert.equal(popup.element('ruleScopeHint').textContent, MESSAGES.en.popInheritedProxyCompact.message + ' · ' + (storage.userRules?.[0] || storage.tempRules[0]));
       await popup.click('removeBtn');
       assert.equal(popup.stats.set.length, 0);
-      assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+      assertRuleManagementTarget(popup, storage.tempRules ? 'tempRules' : 'userRules', (storage.userRules || storage.tempRules)[0]);
     });
   }
 });
@@ -1144,7 +1154,7 @@ test('manual routing during loading follows shared PAC precedence and keeps inhe
   assert.notEqual(popup.element('removeBtn').style.display, 'none');
   assert.equal(popup.element('addWhitelistBtn').disabled, false);
   await popup.click('removeBtn');
-  assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+  assertRuleManagementTarget(popup, 'userRules', 'example.co.uk');
   assert.equal(popup.stats.set.length, 0);
 });
 
@@ -1199,7 +1209,7 @@ test('site direct rules never silently delete underlying proxy rules and always 
   assert.deepEqual(popup.data.userRules, ['docs.example.co.uk']);
   assert.deepEqual(popup.data.userWhitelist, ['example.co.uk']);
   assert.equal(popup.stats.set.length, 0);
-  assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+  assertRuleManagementTarget(popup, 'userWhitelist', 'example.co.uk');
 });
 
 test('popup follows system theme live but keeps explicit theme choice', async () => {
@@ -1264,7 +1274,7 @@ test('direct-to-proxy never removes a parent whitelist even when an exact entry 
   assert.equal(popup.stats.saves.length, 0);
   assert.deepEqual(popup.data.userWhitelist, ['docs.example.co.uk', 'example.co.uk']);
   await popup.click('manageRulesBtn');
-  assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+  assertRuleManagementTarget(popup, 'userWhitelist', 'example.co.uk');
 });
 
 test('concurrent whitelist or proxy changes reject the entire exact direct-to-proxy switch', async (t) => {
@@ -1431,7 +1441,7 @@ test('advanced actions become reachable after expanding More and retain guarded 
       assert.equal(popup.stats.saves.length, 1);
       assert.ok(popup.stats.saves[0].expected[example.field], 'configuration changes still require a read baseline');
     } else {
-      assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+      assertRuleManagementTarget(popup, 'userRules', 'docs.example.co.uk');
       assert.equal(popup.stats.set.length, 0);
     }
   });
@@ -1451,7 +1461,9 @@ test('inherited rule exceptions retain a visible safe management action while Mo
     assert.equal(popup.element('exceptionManageRulesBtn').textContent, MESSAGES.en.popManageRuleCompact.message);
     assert.equal(isExposed(popup.element(storage.userWhitelist ? 'whitelistHint' : 'ruleScopeHint')), true);
     await popup.click('exceptionManageRulesBtn');
-    assert.deepEqual(popup.stats.tabs, [{ url: 'chrome-extension://test/html/options.html#rules' }]);
+    const type = storage.userWhitelist ? 'userWhitelist' : storage.tempRules ? 'tempRules' : 'userRules';
+    const rule = storage.userWhitelist ? 'example.co.uk' : (storage.userRules || storage.tempRules)[0];
+    assertRuleManagementTarget(popup, type, rule);
     assert.equal(popup.stats.set.length, 0);
     for (const [field, rules] of Object.entries(storage)) assert.deepEqual(popup.data[field], rules);
   });

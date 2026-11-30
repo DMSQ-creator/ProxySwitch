@@ -189,3 +189,24 @@ test('automatic consent, privacy, empty records and unknown outcomes have comple
   assert.match(en.t('diagAutoPrivacy'), /not stored or uploaded.*Incognito/);
   assert.match(en.t('diagAutoEarlier'), /Earlier requests cannot be recovered/);
 });
+
+test('refresh verification explains the new recording round and bounded quick undo in every language', () => {
+  const hints = [];
+  for (const locale of ['en', 'zh_CN', 'es', 'ru']) {
+    const hint = harness({ stored: locale }).api.t('diagVerifyFreshHint');
+    assert.ok(hint.trim());
+    assert.doesNotMatch(hint, /diag[A-Z]|\{\w+\}/);
+    hints.push(hint);
+  }
+  assert.equal(new Set(hints).size, 4);
+  assert.match(hints[1], /新一轮记录.*原有 10 分钟内撤销.*后续修改规则/);
+});
+
+test('later-success observation stays qualified and anomaly labels are localized in all four languages', () => {
+  for (const locale of ['en', 'zh_CN', 'es', 'ru']) {
+    const api = harness({ stored: locale }).api;
+    for (const key of ['diagLaterSuccess', 'diagLaterSuccessHint']) assert.ok(api.t(key) !== key);
+    assert.match(api.t('diagEntryFailures', { count: 3 }), /3/);
+  }
+  assert.match(harness({ stored: 'zh_CN' }).api.t('diagLaterSuccessHint'), /曾有异常.*不代表页面或连接已恢复正常/);
+});

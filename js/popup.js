@@ -79,6 +79,8 @@ let inheritedProxyRule = false;
 let exactProxyRuleActive = false;
 let localRuleRoute = false;
 let matchedProxyRule = '';
+let matchedProxyRuleType = 'userRules';
+let matchedProxyHostname = '';
 let siteProxySaved = false;
 let siteProxyBlocked = false;
 let siteTemporaryBlocked = false;
@@ -723,7 +725,15 @@ function renderExceptionManagement() {
 }
 
 function openRuleManagement() {
-  chrome.tabs.create({ url: chrome.runtime.getURL('html/options.html#rules') });
+  // Take the user to the rule behind the visible exception, including a parent
+  // direct rule even when an exact direct entry is present as well.
+  const coverage = getWhitelistCoverage(currentTabDomain, whitelistState.rules);
+  const directRule = coverage.parentMatch || coverage.matched;
+  const currentMatch = matchedProxyHostname === currentTabDomain && matchedProxyRule;
+  const rule = directRule || currentMatch || currentTabDomain;
+  const type = directRule ? 'userWhitelist' : currentMatch ? matchedProxyRuleType : 'userRules';
+  const query = rule ? '?ruleType=' + encodeURIComponent(type) + '&rule=' + encodeURIComponent(rule) : '';
+  chrome.tabs.create({ url: chrome.runtime.getURL('html/options.html' + query + '#rules') });
 }
 
 // Match the PAC's hostname/suffix lookup, without broadening a host to its root domain.
@@ -925,6 +935,8 @@ function checkDomainStatus(items, opts) {
   // PAC, including local-address bypass and manual/temporary rule precedence.
   localRuleRoute = false;
   matchedProxyRule = '';
+  matchedProxyRuleType = 'userRules';
+  matchedProxyHostname = currentTabDomain;
   if (globalThis.ProxySwitchRouting) {
     const route = ProxySwitchRouting.evaluate(currentTabDomain, ProxySwitchRouting.prepare(items), { trial: items.diagnosticTrial });
     routeSource = route.source;
@@ -932,6 +944,7 @@ function checkDomainStatus(items, opts) {
     isProxy = route.source === 'user' || route.source === 'temporary';
     localRuleRoute = route.source === 'local';
     matchedProxyRule = isProxy ? route.rule || '' : '';
+    matchedProxyRuleType = route.source === 'temporary' ? 'tempRules' : 'userRules';
     expectedRoute = route.source === 'default' && isLoading ? 'unknown' : route.route;
     const badge = {
       whitelist: ['popStatusForceDirect', 'arrow-up-right', 'status-direct'],

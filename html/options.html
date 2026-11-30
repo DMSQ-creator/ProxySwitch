@@ -7,6 +7,9 @@
   <title>__MSG_appName__</title>
   <link rel="stylesheet" href="../assets/theme.css">
   <link rel="stylesheet" href="../assets/options.css">
+  <link rel="stylesheet" href="../assets/rule-query.css">
+  <link rel="stylesheet" href="../assets/subscriptions.css">
+  <link rel="stylesheet" href="../assets/rule-annotations.css">
 </head>
 <body>
   <aside class="app-sidebar">
@@ -24,9 +27,8 @@
     <div class="container">
       <div id="storageReadonlyWarning" class="storage-readonly-warning" role="alert" hidden></div>
       <div id="section-server" class="section active">
-        <header class="section-heading"><h2>__MSG_titleServer__</h2><div class="actions"><button id="testLatencyBtn" class="btn btn-ghost btn-sm"><span data-icon="clock" aria-hidden="true"></span>__MSG_btnTestLatency__</button><button id="addServerBtn" class="btn btn-primary btn-sm"><span data-icon="plus" aria-hidden="true"></span>__MSG_btnAddServer__</button></div></header>
-        <p class="help-text section-intro">__MSG_txtCurrentRouteLatency__</p>
-        <div id="latencyResult" class="operation-status" role="status" style="display:none"></div>
+        <header class="section-heading"><h2>__MSG_titleServer__</h2><button id="addServerBtn" class="btn btn-primary btn-sm"><span data-icon="plus" aria-hidden="true"></span>__MSG_btnAddServer__</button></header>
+        <div id="serverSetupNotice" class="setup-notice" hidden><div><strong>__MSG_titleServerSetup__</strong><p id="serverSetupDescription" class="help-text"></p></div><div class="actions"><button id="editSetupServerBtn" class="btn btn-ghost btn-sm">__MSG_btnCheckServer__</button><button id="confirmServerSetupBtn" class="btn btn-primary btn-sm">__MSG_btnConfirmServer__</button></div></div>
         <p id="serverOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p>
         <div id="serverListContainer"></div>
         <div id="serverForm" class="card server-form" style="display:none">
@@ -39,18 +41,23 @@
           </div>
           <div class="actions align-end"><button id="cancelServerItemBtn" class="btn btn-ghost">__MSG_btnCancel__</button><button id="saveServerItemBtn" class="btn btn-primary">__MSG_btnSave__</button></div>
         </div>
+        <details class="card route-test"><summary>__MSG_btnTestLatency__</summary><p class="help-text">__MSG_txtRouteTestScope__</p><label for="latencyTestUrl">__MSG_lblTestTarget__</label><div class="input-action"><input type="url" id="latencyTestUrl" spellcheck="false" autocomplete="off" placeholder="https://www.gstatic.com/generate_204"><button id="testLatencyBtn" class="btn btn-ghost"><span data-icon="clock" aria-hidden="true"></span>__MSG_btnTestLatency__</button></div><p id="latencyContext" class="help-text" hidden></p><div id="latencyResult" class="operation-status" role="status" style="display:none"></div></details>
+        <details class="card proxy-advanced"><summary>__MSG_titleProxyAdvanced__</summary><label for="proxyFallbackDirect">__MSG_lblProxyFallback__</label><select id="proxyFallbackDirect"><option value="true">__MSG_optAllowDirectFallback__</option><option value="false">__MSG_optFailProxyConnection__</option></select><p class="help-text">__MSG_txtProxyFallbackScope__</p><div class="actions"><button id="saveProxyFallbackBtn" class="btn btn-ghost btn-sm">__MSG_btnSave__</button></div><p id="fallbackOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p></details>
       </div>
       <div id="section-rules" class="section">
         <header class="section-heading"><h2>__MSG_menuRules__</h2></header>
+        <details id="ruleQuery" class="card rule-query"><summary>__MSG_queryTitle__</summary><label for="ruleQueryInput">__MSG_queryInput__</label><div class="input-action"><input type="text" id="ruleQueryInput" placeholder="example.com" spellcheck="false" autocomplete="off"><button type="button" id="ruleQueryBtn" class="btn btn-ghost">__MSG_queryButton__</button></div><div id="ruleQueryResult" class="rule-query-result" role="status" aria-live="polite" hidden></div></details>
         <div class="card">
           <label for="ruleTypeSelect" class="sr-only">__MSG_menuRules__</label>
           <select id="ruleTypeSelect" class="rule-type"><option value="userRules">__MSG_selUserRules__</option><option value="userWhitelist">__MSG_selUserWhitelist__</option><option value="tempRules">__MSG_selTempRules__</option></select>
           <div class="rule-toolbar">
-            <label class="sr-only" for="ruleSearch">__MSG_phSearchRule__</label><input type="text" id="ruleSearch" placeholder="__MSG_phSearchRule__">
+            <label class="sr-only" for="ruleSearch">__MSG_ruleSearchAll__</label><input type="text" id="ruleSearch" placeholder="__MSG_ruleSearchAll__">
             <label class="sr-only" for="ruleAddInput">__MSG_phAddRule__</label><input type="text" id="ruleAddInput" placeholder="__MSG_phAddRule__" spellcheck="false"><button id="ruleAddBtn" class="btn btn-primary btn-sm"><span data-icon="plus" aria-hidden="true"></span>__MSG_btnAdd__</button>
           </div>
+          <div class="rule-group-filter"><label for="ruleGroupFilter" class="sr-only">__MSG_ruleGroupLabel__</label><select id="ruleGroupFilter" aria-label="__MSG_ruleGroupLabel__"><option value="">__MSG_ruleGroupAll__</option></select><span class="help-text">__MSG_ruleScopeHint__</span></div>
           <div class="rule-summary"><span>__MSG_txtRuleCount__ <b id="currentRuleCount">0</b> __MSG_txtRuleUnit__</span><span>__MSG_txtRuleHint__</span></div>
           <div class="rule-feedback"><p id="ruleOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p><button id="ruleUndoBtn" class="btn btn-ghost btn-sm" hidden><span data-icon="undo" aria-hidden="true"></span>__MSG_btnUndo__</button></div>
+          <div id="ruleConflictDetails" class="rule-conflict-details" role="status" aria-live="polite" hidden></div>
           <div class="rule-list" id="ruleListContainer"></div>
           <div class="rule-footer"><div class="actions"><button id="ruleExportBtn" class="btn btn-ghost btn-sm"><span data-icon="download" aria-hidden="true"></span>__MSG_btnExport__</button><button id="ruleImportBtn" class="btn btn-ghost btn-sm"><span data-icon="upload" aria-hidden="true"></span>__MSG_btnImport__</button><input type="file" id="ruleFile" hidden accept=".json"></div><button id="ruleClearBtn" class="btn btn-ghost btn-sm text-danger"><span data-icon="trash" aria-hidden="true"></span>__MSG_btnClearList__</button></div>
         </div>
@@ -59,12 +66,29 @@
         <header class="section-heading"><h2>__MSG_titleGfw__</h2></header>
         <div class="card">
           <p class="info-tip">__MSG_txtGfwTip__</p>
-          <div class="form-group"><label for="gfwUrlInput">__MSG_lblGfwUrl__</label><div class="input-action"><input type="text" id="gfwUrlInput" placeholder="https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt" spellcheck="false"><button id="saveGfwUrlBtn" class="btn btn-ghost">__MSG_btnSaveSource__</button></div><p class="help-text">__MSG_txtGfwDraftHint__</p>
+          <div class="form-group"><label for="gfwUrlInput">__MSG_lblGfwUrl__</label><div class="input-action"><input type="text" id="gfwUrlInput" placeholder="https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt" spellcheck="false"><button id="saveGfwUrlBtn" class="btn btn-ghost">__MSG_btnSaveSource__</button></div><p class="help-text">__MSG_subDraftHint__</p>
             <div class="actions mirrors"><button type="button" class="btn btn-ghost btn-sm gfw-mirror-btn" data-url="https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt">GitHub Raw</button><button type="button" class="btn btn-ghost btn-sm gfw-mirror-btn" data-url="https://cdn.jsdelivr.net/gh/gfwlist/gfwlist/gfwlist.txt">jsDelivr CDN</button><button type="button" class="btn btn-ghost btn-sm gfw-mirror-btn" data-url="https://raw.gitmirror.com/gfwlist/gfwlist/master/gfwlist.txt">GitMirror</button></div>
             <p class="help-text">__MSG_txtGfwNoUrl__ <a href="https://github.com/gfwlist/gfwlist" target="_blank" rel="noopener noreferrer">gfwlist/gfwlist<span data-icon="external" aria-hidden="true"></span></a></p>
           </div>
-          <div class="source-status"><div><strong>__MSG_lblCurrentStatus__</strong><div id="gfwStatus" class="help-text">__MSG_statusNotLoaded__</div></div><button id="updateGfwBtn" class="btn btn-primary"><span data-icon="refresh" aria-hidden="true"></span>__MSG_btnUpdateGfw__</button></div>
+          <div class="source-status"><div><strong>__MSG_lblCurrentStatus__</strong><div id="gfwStatus" class="help-text">__MSG_statusNotLoaded__</div></div><div class="actions"><button id="restoreGfwBtn" type="button" class="btn btn-ghost" hidden>__MSG_subRestore__</button><button id="updateGfwBtn" class="btn btn-primary"><span data-icon="refresh" aria-hidden="true"></span>__MSG_subDownload__</button></div></div>
           <p id="gfwOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p>
+          <details id="autoGfwDetails" class="subscription-auto"><summary><span>__MSG_autoGfwTitle__</span><span id="autoGfwSummary" class="help-text"></span></summary>
+            <p class="help-text">__MSG_autoGfwScope__</p>
+            <div class="subscription-auto-controls"><label class="checkbox-label" for="autoGfwEnabled"><input type="checkbox" id="autoGfwEnabled">__MSG_autoGfwEnable__</label><div><label for="autoGfwInterval">__MSG_autoGfwInterval__</label><select id="autoGfwInterval"><option value="6">__MSG_autoGfwEvery6__</option><option value="12">__MSG_autoGfwEvery12__</option><option value="24">__MSG_autoGfwEvery24__</option><option value="168">__MSG_autoGfwEvery168__</option></select></div></div>
+            <dl class="subscription-auto-metadata"><div><dt>__MSG_autoGfwLastCheck__</dt><dd id="autoGfwLastCheck"></dd></div><div><dt>__MSG_autoGfwNextCheck__</dt><dd id="autoGfwNextCheck"></dd></div></dl>
+            <p id="autoGfwStatus" class="help-text" role="status" aria-live="polite"></p>
+            <div class="actions"><button id="autoGfwSaveBtn" type="button" class="btn btn-ghost btn-sm">__MSG_btnSave__</button><button id="autoGfwCheckBtn" type="button" class="btn btn-ghost btn-sm">__MSG_autoGfwCheckNow__</button></div>
+            <p id="autoGfwOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p>
+          </details>
+          <section id="gfwUpdatePreview" class="subscription-preview" aria-labelledby="gfwUpdatePreviewTitle" hidden>
+            <h3 id="gfwUpdatePreviewTitle"></h3><p id="gfwUpdatePreviewSource" class="help-text subscription-source"></p>
+            <p id="gfwUpdateSummary" class="subscription-summary"></p><p id="gfwUpdateCounts" class="help-text"></p>
+            <p id="gfwUpdateWarning" class="subscription-warning" hidden></p>
+            <div id="gfwUpdateExamples" class="subscription-examples"></div>
+            <details id="gfwSkippedDetails" hidden><summary>__MSG_subSkippedDetails__</summary><ul id="gfwSkippedExamples"></ul></details>
+            <p class="help-text">__MSG_subPreviewHint__</p>
+            <div class="actions"><button id="applyGfwPreviewBtn" type="button" class="btn btn-primary">__MSG_subApply__</button><button id="cancelGfwPreviewBtn" type="button" class="btn btn-ghost">__MSG_btnCancel__</button></div>
+          </section>
           <div class="source-preview"><button type="button" id="toggleGfwPreviewBtn" class="preview-toggle" aria-expanded="false" aria-controls="gfwPreviewArea"><span>__MSG_btnGfwPreview__</span><span id="gfwPreviewArrow" data-icon="chevron-down" aria-hidden="true"></span></button><div id="gfwPreviewArea" style="display:none"><label for="gfwContentBox" class="sr-only">__MSG_btnGfwPreview__</label><textarea id="gfwContentBox" class="log-viewer" readonly placeholder="__MSG_phGfwPreview__"></textarea><p class="help-text">__MSG_txtGfwPreviewHint__</p></div></div>
         </div>
       </div>
@@ -95,6 +119,11 @@
   <script src="../js/utils.js"></script>
   <script src="../js/logger.js"></script>
   <script src="../js/configuration.js"></script>
+  <script src="../js/subscriptions.js"></script>
+  <script src="../js/rule-annotations.js"></script>
+  <script src="../js/rule-annotations-ui.js"></script>
+  <script src="../js/routing.js"></script>
+  <script src="../js/rule-query.js"></script>
   <script src="../js/options.js"></script>
 </body>
 </html>

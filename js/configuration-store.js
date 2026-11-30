@@ -3,9 +3,9 @@
   'use strict';
   const RULE_KEYS = ['userRules', 'userWhitelist', 'tempRules', 'gfwDomains'];
   const STRING_LIMITS = { activeServerId: 128, gfwlistUrl: 4096, gitToken: 4096,
-    davUrl: 4096, davUser: 1024, davPass: 4096, lastUpdate: 200 };
+    davUrl: 4096, davUser: 1024, davPass: 4096, lastUpdate: 200, latencyTestUrl: 4096 };
   const KEYS = Object.freeze([...RULE_KEYS, 'serverList', ...Object.keys(STRING_LIMITS),
-    'autoSync', 'syncProvider', 'theme', 'appLanguage', 'ruleCount']);
+    'autoSync', 'syncProvider', 'theme', 'appLanguage', 'ruleCount', 'proxyFallbackDirect', 'serverSetupPending', 'ruleAnnotations', 'gfwPrevious', 'gfwAutoUpdate', 'gfwUpdateIntervalHours']);
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const object = value => !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.prototype.toString.call(value) === '[object Object]';
@@ -57,6 +57,10 @@
       for (const [key, value] of Object.entries(items)) {
         if (RULE_KEYS.includes(key)) {
           clean[key] = configuration.validateRules(value, { allowWildcards: key === 'userRules' || key === 'tempRules' });
+        } else if (key === 'gfwPrevious') {
+          clean[key] = configuration.validateGfwPrevious(value);
+        } else if (key === 'ruleAnnotations') {
+          clean[key] = configuration.validateRuleAnnotations(value);
         } else if (key === 'serverList') {
           if (!Array.isArray(value) || value.length > 1000) fail('invalid_server', key);
           clean[key] = value.map(configuration.validateServer);
@@ -64,11 +68,25 @@
         } else if (own(STRING_LIMITS, key)) {
           if (typeof value !== 'string' || value.length > STRING_LIMITS[key]) fail('invalid_configuration', key);
           if (key === 'activeServerId' && value && !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('invalid_configuration', key);
+          if (key === 'latencyTestUrl' && value) {
+            let url;
+            try { url = new URL(value); } catch (_) { fail('invalid_configuration', key); }
+            if (url.protocol !== 'https:' || url.username || url.password || url.hash) fail('invalid_configuration', key);
+            clean[key] = url.href;
+            continue;
+          }
           // A partially typed subscription URL may be saved locally; backup upload validates it strictly.
           clean[key] = value;
-        } else if (key === 'autoSync') {
+        } else if (key === 'autoSync' || key === 'proxyFallbackDirect' || key === 'gfwAutoUpdate') {
           if (typeof value !== 'boolean') fail('invalid_configuration', key);
           clean[key] = value;
+        } else if (key === 'gfwUpdateIntervalHours') {
+          if (![6, 12, 24, 168].includes(value)) fail('invalid_configuration', key);
+          clean[key] = value;
+        } else if (key === 'serverSetupPending') {
+          // Only install initialization may create an unconfirmed default server.
+          if (value !== false) fail('invalid_configuration', key);
+          clean[key] = false;
         } else if (key === 'ruleCount') {
           if (!Number.isInteger(value) || value < 0 || value > 100000) fail('invalid_configuration', key);
           clean[key] = value;
@@ -95,7 +113,12 @@
     }
     function save(items, expected) {
       let clean; let baseline;
-      try { clean = validate(items); baseline = validateExpected(expected, clean); }
+      try {
+        clean = validate(items); baseline = validateExpected(expected, clean);
+        // Enabling grants scheduled requests to the explicitly saved source.
+        // Compare that source under the same mutation lease as the preference.
+        if (clean.gfwAutoUpdate === true && !own(baseline, 'gfwlistUrl')) fail('invalid_configuration', 'gfwlistUrl');
+      }
       catch (error) { return Promise.reject(error); }
       return run(async () => {
         const fields = [...new Set([...Object.keys(baseline),
@@ -104,6 +127,11 @@
         if (!object(current)) fail('storage_failed');
         for (const [key, descriptor] of Object.entries(baseline)) {
           if (own(current, key) !== descriptor.exists || descriptor.exists && !equal(current[key], descriptor.value)) fail('config_changed', key);
+        }
+        if (clean.gfwAutoUpdate === true) {
+          let source;
+          try { source = new URL(current.gfwlistUrl); } catch (_) { fail('invalid_configuration', 'gfwlistUrl'); }
+          if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) fail('invalid_configuration', 'gfwlistUrl');
         }
         if (own(clean, 'serverList') || own(clean, 'activeServerId')) {
           const servers = own(clean, 'serverList') ? clean.serverList : current.serverList;

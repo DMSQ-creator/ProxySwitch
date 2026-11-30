@@ -1,5 +1,45 @@
 # 更新说明 / Changelog
 
+## v7.16.0 — 2026-11-30
+
+### 中文
+
+本次统一发布 v7.14.0 之后的订阅更新、规则管理、页面诊断与代理配置改进。
+
+- GFWList 自动更新：默认关闭。保存规则源后可选择每 6 小时、12 小时、24 小时或 7 天检查，默认每天一次，也可立即检查；设置页展示上次、下次检查时间和结果。开关与检查间隔仅保存在本机，升级或云恢复不会自动开启。
+- 更新保护：正常规则变更自动应用并保留上一版；未变化时不覆盖更新时间及恢复快照。空列表、非法内容、过大响应或下载失败保留当前规则，明显减少或大批替换需手动下载、预览并确认，不静默替换。
+- 调度与一致性：沿用 `alarms` 权限，无需一直打开设置页。后台唤醒后恢复计划，错过多轮只安排一次补检，失败退避重试；浏览器关闭时不检查，实际执行时间可能延后。关闭、换源、手动更新或重置会使旧任务失效，串行校验防止迟到结果覆盖新设置；不自动切换代理模式或接管其他扩展的代理。
+- 订阅预览与恢复：手动下载后先查看新增、删除、保留数量和示例，再确认应用；下载失败、过期预览或非法内容不覆盖当前规则。支持预览并恢复本机上一版订阅，预览不会提前保存草稿中的规则源地址。
+- 解析边界：明确支持域名规则，统计忽略、重复、不支持与无效条目。复杂路径、正则、通配和例外语法不被静默扩大为全域规则；下载及解析均有大小上限。
+- 页面请求诊断：弹窗入口显示本轮曾出现异常的域名数量，排除旧记录；新增域名搜索、WebSocket 筛选及简短错误解释。后续成功响应与累计异常分别展示，并保留原始错误；保存规则、一次请求成功或握手完成不代表网站已恢复。
+- 刷新验证与撤销：添加规则后可返回网页、安全撤销或主动刷新验证。明确点击“刷新验证”会开启新一轮记录，仍保留最近一次新增规则在原有 10 分钟期限内的安全撤销；后续修改受校验保护，普通导航不继承旧撤销。
+- 域名规则查询：在规则管理输入任意域名或网站地址，查看当前模式、预计线路、优先命中及低优先级规则，并定位手动规则。查询仅在本机计算，不访问目标网站。
+- 规则整理与冲突提示：支持手动备注、分组、按组筛选、搜索备注及修改域名时迁移备注；添加或编辑规则时提示父子域名和通配覆盖。弹窗及诊断中的管理入口定位对应列表与规则，不自动删除冲突项。分组仅用于整理，同一域名规则仍对所有网页生效，原有格式与优先级保持兼容。
+- 首次配置：默认提供 `SOCKS5 127.0.0.1:1080`，提示核对代理软件实际协议和监听端口；升级不覆盖已有服务器配置。
+- 线路测试与回退：支持自选 HTTPS 测试目标，展示当前模式、目标及结果，不切换代理模式，也不将请求耗时当作代理服务器自身延迟。新增自动模式代理失败后是否允许直连的选项，默认允许；关闭后命中代理的请求不提供直连后备项，白名单、本地地址及其他直连规则不受影响。
+- 界面与兼容：保留原 Logo、浅色／深色／跟随系统主题，完善四语界面、窄屏布局及中英说明；最低支持 Chrome 95，无新增权限。
+- 隐私与备份：订阅请求不携带 Cookie 或来源引用；自动更新偏好、检查状态、测试地址、首次配置状态及上一版订阅快照只保存在本机，不进入云备份。故障记录仅保存安全错误类别，不保存完整规则源地址或订阅正文。仍在使用的正式规则备注与回退策略可随配置备份，临时规则备注和已删除规则的本机备注不进入云备份。
+- 验证：833 项自动化测试通过。
+
+### English
+
+This release brings together the subscription, rule-management, page-diagnostics, and proxy-configuration improvements since v7.14.0.
+
+- GFWList automatic updates: off by default. After saving a source, choose checks every 6, 12, or 24 hours, or 7 days; the default is daily, with Check now also available. Settings shows the last/next check and its result. Preferences remain on this device; upgrading or restoring cloud configuration does not enable them.
+- Update protection: ordinary changes apply automatically with one previous-version snapshot. Unchanged lists preserve the update timestamp and recovery snapshot. Empty, invalid, oversized, or failed downloads keep active rules; large decreases or mass replacements require manual download, preview, and confirmation.
+- Scheduling and consistency: uses the existing `alarms` permission without keeping Options open. Worker wake-up restores the schedule, missed intervals coalesce into one check, and failures use backoff. Checks cannot run while the browser is closed and may be delayed. Disabling, changing sources, manually updating, or resetting invalidates older tasks; serialized validation prevents late results from overwriting newer settings. Updates do not switch proxy modes or take over another extension's proxy settings.
+- Subscription preview and recovery: manually download and review added, removed, and retained counts and examples before applying. Failed downloads, stale previews, and invalid content preserve current rules. Preview and restore the previous local subscription; previewing does not save a draft source URL.
+- Parsing boundaries: support domain rules and count ignored, duplicate, unsupported, and invalid entries. Complex paths, regular expressions, wildcard expressions, and exception syntax are not silently broadened into domain-wide rules. Download and parsing sizes are bounded.
+- Page-request diagnostics: the popup counts domains that had errors in the current round, excluding stale records. Added domain search, a WebSocket filter, and short error explanations. Subsequent successes and cumulative errors are shown separately, with original errors retained. Saving a rule, receiving one successful response, or completing a handshake does not prove the site has recovered.
+- Refresh verification and undo: after adding rules, return to the page, safely undo, or explicitly refresh to verify. Refresh and verify starts a new observation round while preserving the latest addition's safe undo within its original 10-minute deadline. Later edits remain protected, and ordinary navigation does not inherit old undo controls.
+- Domain-rule queries: enter any domain or website address in rule management to inspect the current mode, predicted route, first match, and lower-priority rules, with links to manual rules. Queries run locally without visiting the target.
+- Rule organization and conflict notices: add notes and groups, filter by group, search notes, and carry annotations when renaming a rule. Adding or editing rules detects parent/child and wildcard overlaps. Management links from the popup and diagnostics locate the correct list and rule without automatically deleting conflicts. Groups only organize rules; domain rules still apply across websites, with existing formats and priorities preserved.
+- First-use setup: provide `SOCKS5 127.0.0.1:1080` by default and prompt users to confirm their proxy application's actual protocol and listening port. Upgrades retain existing server configuration.
+- Route tests and fallback: choose an HTTPS test target and see the current mode, target, and result. Tests neither switch modes nor present request duration as independent proxy-server latency. Choose whether Auto mode may fall back to a direct connection after a proxy failure; the default allows it. Disabling fallback removes DIRECT from proxy-matched routes without affecting direct-list, local, or other direct routes.
+- Interface and compatibility: retain the original logo and Light, Dark, and System themes, with four-language UI, narrow-layout improvements, and bilingual documentation. Chrome 95 remains supported; no additional permissions.
+- Privacy and backups: subscription requests omit cookies and referrers. Automatic-update preferences/status, test targets, setup state, and previous subscription snapshots stay local and out of cloud backups. Fault records use safe error categories rather than full source URLs or subscription contents. Active permanent-rule annotations and fallback policy may be included in configuration backups; temporary-rule and dormant annotations are excluded.
+- Validation: all 833 automated tests passed.
+
 ## v7.14.0 — 2026-10-14
 
 ### 中文

@@ -78,7 +78,9 @@ html[data-theme="dark"] .domain-card[data-icon-key="pac_org"] { --route-text: #e
 .popup-footer .ps-diag-entry { flex: 1; min-width: 0; width: auto; padding: 10px 0; min-height: 44px; border: 0; border-radius: 0; background: transparent; }
 .popup-footer .ps-diag-entry:hover { background: transparent; color: var(--primary); }
 .ps-diag-entry > .ps-diag-icon { color: var(--text-sub); }
-.ps-diag-entry small { display: none; }
+.popup-footer .ps-diag-entry-copy { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 5px; }
+.popup-footer .ps-diag-entry small { display: inline-flex; color: var(--warning); background: var(--warning-bg); padding: 1px 5px; border-radius: 5px; font-size: 10px; line-height: 1.5; }
+.popup-footer .ps-diag-entry small[hidden] { display: none; }
 .footer { display: flex; align-items: center; gap: 6px; flex-shrink: 0; border: 0; min-height: 44px; padding: 10px 0 10px 10px; background: transparent; color: var(--text-sub); text-align: left; font-size: 13px; }
 .home-trial:not(:empty) { padding: 0 16px 12px; }
 .footer [data-icon] { width: 16px; height: 16px; }

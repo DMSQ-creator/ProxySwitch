@@ -34,6 +34,23 @@ test('recognized old backup versions share the safe current core schema', () => 
   }
 });
 
+test('fallback policy is optional in old backups, strictly boolean when present, and excludes local-only setup data', () => {
+  for (const backupVer of [1, 2, 3, 4, 5]) {
+    assert.deepEqual(config.validateBackup({ backupVer, userRules: [] }), { userRules: [] });
+  }
+  for (const proxyFallbackDirect of [true, false]) {
+    assert.deepEqual(config.validateBackup({ backupVer: 5, proxyFallbackDirect,
+      serverSetupPending: true, latencyTestUrl: 'https://private-test.example/check' }), { proxyFallbackDirect });
+  }
+  for (const proxyFallbackDirect of ['false', 0, null, {}, []]) {
+    assert.throws(() => config.validateBackup({ backupVer: 5, userRules: [], proxyFallbackDirect }),
+      error => error.code === 'invalid_backup' && error.field === 'proxyFallbackDirect');
+  }
+  assert.deepEqual(config.summarizeBackup({ proxyFallbackDirect: false }, {}), {
+    fields: [{ key: 'proxyFallbackDirect', previousCount: null, count: null, clears: false }],
+  });
+});
+
 test('backup validation rejects malformed types, servers and references atomically', () => {
   for (const remote of [[], null, { backupVer: 5 }, { backupVer: 5, userRules: [1] }, { backupVer: 5, userWhitelist: ['*.example.com'] },
     { backupVer: 5, userRules: null }, { backupVer: 5, serverList: 'bad' }, { backupVer: 5, gfwlistUrl: 'javascript:alert(1)' },
@@ -59,4 +76,29 @@ test('preview summary includes zero counts and replacement-only metadata', () =>
       { key: 'activeServerId', previousCount: null, count: null, clears: false },
     ],
   });
+});
+
+test('backup notes are optional, permanent-only, and summarized as explicit replacement counts', () => {
+  const ruleAnnotations = { version: 1, entries: [
+    { type: 'userRules', rule: 'example.com', note: 'API dependency', group: 'Work' },
+    { type: 'tempRules', rule: 'session.example', note: 'temporary note', group: '' },
+  ] };
+  const cleaned = config.validateBackup({ backupVer: 5, ruleAnnotations, gfwPrevious: { domains: ['private.example'] } });
+  assert.deepEqual(cleaned.ruleAnnotations.entries, ruleAnnotations.entries.slice(0, 1));
+  assert.equal(cleaned.gfwPrevious, undefined);
+  assert.deepEqual(config.summarizeBackup({ ruleAnnotations: { version: 1, entries: [] } }, { ruleAnnotations }), {
+    fields: [{ key: 'ruleAnnotations', previousCount: 1, count: 0, clears: true }],
+  });
+  assert.throws(() => config.validateBackup({ backupVer: 5, ruleAnnotations: { version: 1, entries: [{ type: 'userRules', rule: 'example.com', note: 123, group: '' }] } }),
+    error => error.code === 'invalid_backup' && error.field === 'ruleAnnotations');
+});
+
+test('previous subscription snapshot is bounded, normalized and local-only', () => {
+  const snapshot = { version: 1, domains: [' EXAMPLE.com ', 'example.com'], url: 'https://rules.example/list', lastUpdate: '2026-10-16', createdAt: 123, extra: 'ignored' };
+  assert.deepEqual(config.validateGfwPrevious(snapshot), { version: 1, domains: ['example.com'], url: 'https://rules.example/list', lastUpdate: '2026-10-16', createdAt: 123 });
+  assert.equal(config.validateGfwPrevious(null), null);
+  for (const change of [{ version: 2 }, { domains: [] }, { domains: ['*.example.com'] }, { url: 'javascript:alert(1)' },
+    { url: 'https://user:pass@rules.example/list' }, { lastUpdate: 'x'.repeat(201) }, { createdAt: -1 }, { createdAt: Infinity }]) {
+    assert.throws(() => config.validateGfwPrevious({ ...snapshot, ...change }), error => error.code === 'invalid_configuration' && error.field === 'gfwPrevious');
+  }
 });

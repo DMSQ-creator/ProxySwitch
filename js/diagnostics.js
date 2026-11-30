@@ -11,6 +11,8 @@
   const UI_KEY = 'diagnosticUiState';
   const AUTO_UI_KEY = 'diagnosticAutoUiState';
   const UI_TTL = 30 * 60 * 1000;
+  const HOME_REFRESH_KEYS = new Set(['diagnosticSession', 'diagnosticTrial', 'diagnosticRuleUndo', 'diagnosticAutoCapture',
+    'userRules', 'userWhitelist', 'gfwDomains', 'tempRules', 'serverList', 'activeServerId', 'proxyFallbackDirect', 'proxyRuntimeStatus']);
   let sourceTabId = null;
   let sourceHostname = '';
   let sourceUrl = '';
@@ -25,6 +27,9 @@
   let open = fullPage;
   let view = 'requests';
   let filter = fullPage ? 'all' : 'different';
+  let search = '';
+  let websocketOnly = false;
+  let composingSearch = false;
   let direction = 'proxy';
   let selected = new Set();
   let expanded = new Set();
@@ -36,6 +41,8 @@
   let messageKey = '';
   let messageError = false;
   let pollTimer = null;
+  let homeRefreshTimer = null;
+  let homeRefreshNeeded = false;
   let persistTimer = null;
   let lastSessionId = null;
   let savedUi = null;
@@ -119,7 +126,8 @@
     const receipt = state && state.ruleUndo;
     const session = localSession();
     const clearedAutomatic = receipt && receipt.context === 'auto' && hasAutomatic() && !state.autoCapture.enabled && !state.session;
-    return receipt && receipt.tabId === sourceTabId && receipt.expiresAt > Date.now() && (session && receipt.sessionId === session.id || clearedAutomatic) ? receipt : null;
+    return receipt && receipt.viewAvailable !== false && receipt.tabId === sourceTabId && receipt.expiresAt > Date.now() &&
+      (session && (receipt.viewSessionId || receipt.sessionId) === session.id || clearedAutomatic) ? receipt : null;
   }
   function rulesPending() { return !!(state && state.ruleUndo && state.ruleUndo.pendingApply); }
   function ruleWritesBlocked() { return trialBlocksChange() || rulesPending(); }
@@ -142,12 +150,44 @@
     // events have their own unconfirmed count and must not enter this filter.
     return row.error === 'net::ERR_ABORTED' ? 0 : Math.max(0, Number(row.failed) || 0);
   }
+  function laterSuccess(row) {
+    // One later response is useful evidence, not proof that every resource or
+    // an established socket works. Keep cumulative errors and badge counts.
+    return !row.stale && (networkErrors(row) > 0 || httpErrors(row) > 0) && row.lastResult === 'success' && Number.isFinite(row.lastResultAt);
+  }
 
   function matchesFilter(row) {
+    if (filter !== 'all' && row.stale) return false;
     if (filter === 'different') return different(row);
     if (filter === 'failed') return networkErrors(row) > 0;
     if (filter === 'http') return httpErrors(row) > 0;
     return true;
+  }
+
+  function isWebSocket(row) { return Array.isArray(row.types) && row.types.includes('websocket'); }
+  function matchesSearch(row) {
+    return (!websocketOnly || isWebSocket(row)) && (!search.trim() || row.host.toLowerCase().includes(search.trim().toLowerCase()));
+  }
+
+  function issueSummary(row) {
+    if (networkErrors(row)) {
+      const code = String(row.error || '');
+      if (/ERR_(NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|DNS_)/.test(code)) return ['diagIssueDns', 'diagAdviceDns'];
+      if (/ERR_(TIMED_OUT|CONNECTION_TIMED_OUT)/.test(code)) return ['diagIssueTimeout', 'diagAdviceConnection'];
+      if (/ERR_(PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SOCKS_CONNECTION_FAILED|NO_SUPPORTED_PROXIES)/.test(code)) return ['diagIssueProxy', 'diagAdviceProxy'];
+      if (/ERR_CERT_|ERR_SSL_|ERR_TLS_/.test(code)) return ['diagIssueTls', 'diagAdviceTls'];
+      if (/ERR_BLOCKED_BY_/.test(code)) return ['diagIssueBlocked', 'diagAdviceBlocked'];
+      if (/ERR_(CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|CONNECTION_ABORTED)/.test(code)) return ['diagIssueConnection', 'diagAdviceConnection'];
+      return ['diagIssueNetwork', 'diagAdviceConnection'];
+    }
+    if (httpErrors(row)) {
+      const status = Number(row.lastHttpErrorStatus || row.lastStatus);
+      if (status === 401 || status === 403) return ['diagIssueAccess', 'diagAdviceAccess'];
+      if (status === 429) return ['diagIssueRateLimit', 'diagAdviceRateLimit'];
+      if (status >= 500) return ['diagIssueServer', 'diagAdviceServer'];
+      return ['diagIssueHttp', 'diagAdviceHttp'];
+    }
+    return null;
   }
 
   function message(key, error = false) { messageKey = key; messageError = error; }
@@ -239,6 +279,9 @@
 
   async function readState() {
     if (reading || destroyed || !sourceReady) return;
+    homeRefreshNeeded = false;
+    if (homeRefreshTimer) clearTimeout(homeRefreshTimer);
+    homeRefreshTimer = null;
     reading = true;
     const revision = sourceRevision;
     const reply = await request('PS_DIAG_GET', { tabId: sourceTabId });
@@ -262,6 +305,9 @@
     }
     else readError = true;
     render();
+    // A relevant storage event can arrive while GET is awaiting the worker.
+    // Retain that invalidation and read once more after this response settles.
+    if (homeRefreshNeeded) scheduleHomeRefresh();
   }
 
   async function mutate(type, payload, successKey) {
@@ -359,6 +405,19 @@
     pollTimer = setTimeout(async () => { if (hasAutomatic()) refreshSource(); await readState(); schedulePoll(); }, 1000);
   }
 
+  function scheduleHomeRefresh() {
+    if (destroyed || fullPage || open || !entry) return;
+    homeRefreshNeeded = true;
+    if (document.hidden || !sourceReady || reading || homeRefreshTimer) return;
+    // Coalesce cache/config bursts without repeatedly waking an idle worker.
+    // Unlike a trailing debounce, continuous page traffic cannot starve updates.
+    homeRefreshTimer = setTimeout(() => {
+      homeRefreshTimer = null;
+      if (destroyed || document.hidden || open || !homeRefreshNeeded) return;
+      readState();
+    }, 300);
+  }
+
   function navigate(next) {
     view = next;
     if (!pendingMutation && !(next === 'requests' && messageKey === 'diagRulesUnconfirmed')) message('');
@@ -380,14 +439,17 @@
     root.hidden = true;
     document.body.classList.remove('ps-diag-open');
     schedulePoll();
+    scheduleHomeRefresh();
     if (entry) entry.focus();
   }
 
-  function requestPermissionAndStart(replace) {
+  function requestPermissionAndStart(replace, verify = false) {
     if (busy || !sourceValid) return;
     if (ruleWritesBlocked()) { message(rulesPending() ? 'diagRulesPending' : state.trial.pendingCleanup ? 'diagRecovery' : 'diagOtherTrial', true); render(); return; }
     if (replace && !window.confirm(t('diagReplaceConfirm'))) return;
-    const start = () => mutate('PS_DIAG_START', { tabId: sourceTabId, ...(replace ? { replace: true } : {}) });
+    const session = localSession();
+    const receipt = verify ? localRuleUndo() : null;
+    const start = () => mutate('PS_DIAG_START', { tabId: sourceTabId, ...(session ? { sessionId: session.id } : {}), ...(receipt ? { undoId: receipt.id } : {}), ...(replace ? { replace: true } : {}) }, verify ? 'diagVerifyStarted' : '');
     if (state && (state.permission || automaticEnabled())) { start(); return; }
     // Invoke directly in the button gesture, before any asynchronous work (Chrome 95).
     try {
@@ -467,10 +529,11 @@
     document.getElementById('diagnosticsEntryTitle').textContent = t('diagEntry');
     const rows = localRows();
     const failures = rows.filter(row => !row.stale && (networkErrors(row) || httpErrors(row))).length;
-    const hint = automaticEnabled()
-      ? t(failures ? 'diagEntryFailures' : 'diagEntryDomains', { count: failures || rows.length })
-      : rows.length ? `${t('diagFilterDifferent')} ${rows.filter(different).length} · ${t('diagFilterFailed')} ${rows.filter(row => networkErrors(row) > 0).length}` : t('diagEntryHint');
-    document.getElementById('diagnosticsEntryHint').textContent = hint;
+    const hint = document.getElementById('diagnosticsEntryHint');
+    hint.textContent = failures ? t('diagEntryAnomalies', { count: failures }) : '';
+    hint.hidden = !failures;
+    hint.setAttribute('title', t('diagEntryFailures', { count: failures }));
+    entry.setAttribute('aria-label', failures ? `${t('diagEntry')} · ${t('diagEntryFailures', { count: failures })}` : t('diagEntry'));
     const trial = activeTrial();
     homeTrial.replaceChildren();
     if (trial) homeTrial.appendChild(trialCard(trial, true));
@@ -478,6 +541,7 @@
 
   function renderDomain(row) {
     const wrap = el('div', 'ps-diag-domain');
+    if (row.stale) wrap.classList.add('ps-diag-domain-stale');
     const line = el('div', 'ps-diag-domain-line');
     const label = el('label', 'ps-diag-label');
     const input = el('input');
@@ -490,12 +554,17 @@
     const copy = el('span', 'ps-diag-domain-copy');
     const hostLine = el('span', 'ps-diag-host-line');
     hostLine.appendChild(el('span', 'ps-diag-host', row.host));
-    const websocket = Array.isArray(row.types) && row.types.includes('websocket');
+    const websocket = isWebSocket(row);
     if (websocket) hostLine.appendChild(el('span', 'ps-diag-type', t('diagWebSocket')));
     copy.appendChild(hostLine);
     const meta = el('span', 'ps-diag-meta');
     meta.append(el('span', '', t('diagRoute')), routeBadge(row.route), el('span', (networkErrors(row) || httpErrors(row)) && !row.stale ? 'ps-diag-problem' : '', row.stale ? t('diagStale') : requestSummary(row)));
     copy.appendChild(meta);
+    if (laterSuccess(row)) {
+      const observation = el('span', 'ps-diag-later-success', t('diagLaterSuccess'));
+      observation.setAttribute('title', t('diagLaterSuccessHint'));
+      copy.appendChild(observation);
+    }
     label.append(input, copy);
     const toggle = button('diagDetails', 'expand', 'ps-diag-expand');
     toggle.replaceChildren(icon(expanded.has(row.host) ? 'up' : 'down'));
@@ -506,15 +575,31 @@
     toggle.disabled = false;
     line.append(label, toggle);
     wrap.appendChild(line);
-    if (conflict(row)) wrap.appendChild(el('p', 'ps-diag-conflict', t('diagManualConflict')));
+    if (conflict(row)) {
+      const conflicts = row[direction === 'proxy' ? 'conflictsProxy' : 'conflictsDirect'];
+      const match = Array.isArray(conflicts) && conflicts.find(item => item && typeof item.rule === 'string' && ['user', 'whitelist'].includes(item.source));
+      const note = el('p', 'ps-diag-conflict', match ? t('diagConflictRule', { rule: match.rule }) : t('diagManualConflict'));
+      const link = button('diagViewRule', match ? 'conflict-rule' : 'settings', 'ps-diag-link');
+      if (match) { link.dataset.rule = match.rule; link.dataset.ruleType = match.source === 'whitelist' ? 'userWhitelist' : 'userRules'; }
+      link.dataset.focus = 'conflict:' + row.host;
+      link.disabled = false;
+      note.appendChild(link); wrap.appendChild(note);
+    }
     if (expanded.has(row.host)) {
       const details = el('div', 'ps-diag-detail');
+      const issue = issueSummary(row);
+      if (issue) {
+        const explanation = el('div', 'ps-diag-issue');
+        explanation.append(el('strong', '', t(issue[0])), el('p', '', t(issue[1])));
+        details.appendChild(explanation);
+      }
       const dl = el('dl');
       const add = (key, value) => { dl.append(el('dt', '', t(key)), el('dd', '', value)); };
       add('diagMatched', `${t(sources[row.source] || 'diagSourceDefault')}${row.rule ? ' · ' + String(row.rule) : ''}`);
       add('diagTypes', Array.isArray(row.types) ? row.types.map(type => type === 'websocket' ? t('diagWebSocket') : type).join(', ') : '—');
       add('diagRequest', requestSummary(row));
       if (row.lastStatus) add('diagLastStatus', 'HTTP ' + row.lastStatus);
+      if (laterSuccess(row)) details.appendChild(el('p', 'ps-diag-observation', t('diagLaterSuccessHint')));
       if (row.error) add('diagLastError', row.error);
       details.append(dl, el('p', '', t('diagPrediction')));
       if (websocket) details.appendChild(el('p', 'ps-diag-websocket-hint', t('diagWebSocketHint')));
@@ -601,7 +686,7 @@
     if (!session && !hasAutomatic()) { if (!other && sourceValid) emptyState(content); return; }
     if (hasAutomatic() && !automaticEnabled() && (!session || session.auto)) return;
     if (state.mode !== 'pac_script') content.appendChild(el('p', 'ps-diag-notice', t('diagModeRequired')));
-    if (session && session.rulesChanged && !session.auto) content.appendChild(el('p', 'ps-diag-notice', t('diagRulesChanged')));
+    if (rows.some(row => row.stale)) content.appendChild(el('p', 'ps-diag-notice', t(rows.every(row => row.stale) ? 'diagWaitingNewRequests' : 'diagOldRecordsHint')));
     const stopKeys = { navigation: 'diagNavigation', permission_revoked: 'diagPermissionRevoked' };
     if (session && stopKeys[session.stopReason] && !session.auto) content.appendChild(el('p', 'ps-diag-notice', t(stopKeys[session.stopReason])));
     const capture = el('div', 'ps-diag-capture');
@@ -620,8 +705,19 @@
     capture.appendChild(controls); content.appendChild(capture);
     if (automaticEnabled() && state.autoCapture.storage === 'memory') content.appendChild(el('p', 'ps-diag-memory-note', t('diagAutoMemory')));
     if (automaticEnabled() && !rows.length) { automaticEmpty(content); return; }
+    const tools = el('div', 'ps-diag-search-tools');
+    const query = el('input', 'ps-diag-search');
+    query.type = 'search'; query.value = search; query.maxLength = 253;
+    query.dataset.focus = 'search'; query.dataset.search = 'true';
+    query.setAttribute('placeholder', t('diagSearchDomains')); query.setAttribute('aria-label', t('diagSearchDomains'));
+    query.setAttribute('autocomplete', 'off'); query.setAttribute('spellcheck', 'false');
+    const socket = button('diagWebSocket', 'websocket-filter', 'ps-diag-socket-filter');
+    socket.setAttribute('aria-pressed', String(websocketOnly)); socket.setAttribute('title', t('diagOnlyWebSocket')); socket.disabled = false;
+    tools.append(query, socket); content.appendChild(tools);
     const filters = el('div', 'ps-diag-filters');
-    const counts = { different: rows.filter(different).length, failed: rows.filter(row => networkErrors(row) > 0).length, http: rows.filter(row => httpErrors(row) > 0).length, all: rows.length };
+    const searchedRows = rows.filter(matchesSearch);
+    const currentRows = searchedRows.filter(row => !row.stale);
+    const counts = { different: currentRows.filter(different).length, failed: currentRows.filter(row => networkErrors(row) > 0).length, http: currentRows.filter(row => httpErrors(row) > 0).length, all: searchedRows.length };
     for (const [name, key] of [['different', 'diagFilterDifferent'], ['failed', 'diagFilterFailed'], ['http', 'diagFilterHttp'], ['all', 'diagFilterAll']]) {
       const tab = button(key, 'filter'); tab.className = ''; tab.dataset.filter = name; tab.dataset.focus = 'filter:' + name;
       tab.setAttribute('aria-pressed', String(filter === name)); tab.disabled = false;
@@ -631,8 +727,8 @@
     const list = el('div', 'ps-diag-list');
     list.setAttribute('aria-label', t('diagTitle'));
     // Selected rows remain visible when live routing changes; no hidden selection surprise.
-    const visible = rows.filter(row => selected.has(row.host) || matchesFilter(row));
-    if (automaticEnabled()) visible.sort((a, b) => Number(!b.stale && !!networkErrors(b)) - Number(!a.stale && !!networkErrors(a)) || Number(!b.stale && !!httpErrors(b)) - Number(!a.stale && !!httpErrors(a)));
+    const visible = rows.filter(row => selected.has(row.host) || matchesSearch(row) && matchesFilter(row));
+    if (automaticEnabled()) visible.sort((a, b) => Number(!!a.stale) - Number(!!b.stale) || Number(!b.stale && !!networkErrors(b)) - Number(!a.stale && !!networkErrors(a)) || Number(!b.stale && !!httpErrors(b)) - Number(!a.stale && !!httpErrors(a)));
     for (const row of visible) list.appendChild(renderDomain(row));
     if (!visible.length) list.appendChild(el('div', 'ps-diag-empty', t(rows.length ? 'diagNoMatches' : 'diagNoRecords')));
     content.append(list, el('p', 'ps-diag-hint', t('diagCaveat')));
@@ -672,6 +768,8 @@
   }
 
   function render() {
+    // Leave IME composition intact; the latest state is rendered on compositionend.
+    if (composingSearch) return;
     // GET polling must not destroy focused controls or keep their animation-frame
     // stability checks perpetually restarting. Repaint only observable changes;
     // backend bookkeeping timestamps are deliberately not part of this signature.
@@ -681,7 +779,7 @@
     } : null;
     const trial = activeTrial();
     const signature = JSON.stringify({
-      open, view, filter, direction, selected: [...selected], expanded: [...expanded], busy,
+      open, view, filter, search, websocketOnly, direction, selected: [...selected], expanded: [...expanded], busy,
       pendingMutation, messageKey, messageError, readError, sourceReady, sourceLookupFailed, sourceValid,
       sourceTabId, sourceHostname, sourceRevision, obsoleteSessionId, state: observedState, collecting: isCollecting(),
       permissionRevoked,
@@ -696,6 +794,7 @@
     const oldContent = root.querySelector('.ps-diag-content');
     const scrollTop = oldContent ? oldContent.scrollTop : 0;
     const focused = document.activeElement && root.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
+    const selectionRange = focused === 'search' ? [document.activeElement.selectionStart, document.activeElement.selectionEnd, document.activeElement.selectionDirection] : null;
     root.replaceChildren();
     root.setAttribute('aria-label', t('diagFullTitle'));
     document.title = fullPage ? `${t('diagFullTitle')} · ProxySwitch` : 'ProxySwitch';
@@ -726,8 +825,16 @@
         const control = button(key, action, 'ps-diag-link');
         if (trialBlocksChange()) { control.disabled = true; control.setAttribute('title', t('diagErrorTrialConflict')); }
         status.appendChild(control);
+        return control;
       };
       if (receipt.pendingApply) receiptAction('diagRetryApply', 'retry-rules');
+      if (!receipt.pendingApply && !receipt.undone) {
+        const verify = receiptAction('diagRefreshVerify', 'refresh-verify');
+        verify.setAttribute('title', t('diagVerifyFreshHint'));
+        verify.setAttribute('aria-description', t('diagVerifyFreshHint'));
+        verify.disabled = busy || !sourceValid || ruleWritesBlocked() || !localSession();
+        receiptAction('diagReturnPage', 'verify');
+      }
       if (!receipt.undone && receipt.canUndo) receiptAction('diagUndoRules', 'undo-rules');
       if (!receipt.undone && !receipt.canUndo) status.appendChild(el('span', 'ps-diag-undo-unavailable', t('diagUndoUnavailable')));
     }
@@ -741,7 +848,10 @@
     if (focused) {
       // Attribute values are compared rather than interpolated into a selector.
       const replacement = [...root.querySelectorAll('[data-focus]')].find(node => node.dataset.focus === focused);
-      if (replacement && !replacement.disabled) replacement.focus({ preventScroll: true });
+      if (replacement && !replacement.disabled) {
+        replacement.focus({ preventScroll: true });
+        if (selectionRange && typeof replacement.setSelectionRange === 'function' && Number.isInteger(selectionRange[0])) replacement.setSelectionRange(...selectionRange);
+      }
     }
   }
 
@@ -756,6 +866,7 @@
     else if (action === 'replace') requestPermissionAndStart(true);
     else if (action === 'retry') { if (sourceLookupFailed) resolveSource(); else readState(); }
     else if (action === 'filter') { uiTouched = true; filter = node.dataset.filter; remember(); render(); }
+    else if (action === 'websocket-filter') { websocketOnly = !websocketOnly; render(); }
     else if (action === 'expand') { expanded.has(node.dataset.host) ? expanded.delete(node.dataset.host) : expanded.add(node.dataset.host); render(); }
     else if (action === 'review') { if (selectedRows().length) navigate('review'); }
     else if (action === 'add-rules') {
@@ -781,11 +892,23 @@
         mutate(action === 'undo-rules' ? 'PS_DIAG_UNDO_RULES' : 'PS_DIAG_RETRY_RULES', { undoId: receipt.id });
       }
     } else if (action === 'verify') returnToSource();
+    else if (action === 'refresh-verify') requestPermissionAndStart(false, true);
+    else if (action === 'conflict-rule') openPage(`html/options.html?ruleType=${encodeURIComponent(node.dataset.ruleType)}&rule=${encodeURIComponent(node.dataset.rule)}#rules`);
     else if (action === 'settings') openPage('html/options.html#rules');
     else if (action === 'full') openPage(`html/diagnostics.html?tabId=${Number.isInteger(sourceTabId) ? sourceTabId : ''}`);
   }
 
   root.addEventListener('click', onClick);
+  root.addEventListener('input', event => {
+    if (!event.target.dataset.search) return;
+    search = event.target.value.slice(0, 253);
+    render();
+  });
+  root.addEventListener('compositionstart', event => { if (event.target.dataset.search) composingSearch = true; });
+  root.addEventListener('compositionend', event => {
+    if (!event.target.dataset.search) return;
+    composingSearch = false; search = event.target.value.slice(0, 253); render();
+  });
   if (homeTrial) homeTrial.addEventListener('click', onClick);
   root.addEventListener('change', event => {
     uiTouched = true;
@@ -798,11 +921,20 @@
     }
     remember(); render();
   });
-  if (entry) entry.addEventListener('click', () => navigate('requests'));
-  document.addEventListener('visibilitychange', schedulePoll);
+  if (entry) entry.addEventListener('click', event => {
+    if (event.target === document.getElementById('diagnosticsEntryHint')) filter = 'all';
+    navigate('requests');
+  });
+  document.addEventListener('visibilitychange', () => {
+    schedulePoll();
+    if (!document.hidden && homeRefreshNeeded) scheduleHomeRefresh();
+  });
   window.addEventListener('pagehide', () => {
     destroyed = true;
     if (pollTimer) clearTimeout(pollTimer);
+    if (homeRefreshTimer) clearTimeout(homeRefreshTimer);
+    homeRefreshTimer = null;
+    homeRefreshNeeded = false;
     if (sourceTimer) clearTimeout(sourceTimer);
     if (persistTimer) {
       clearTimeout(persistTimer);
@@ -823,9 +955,13 @@
       if (fullPage) applyTheme(items && items.theme);
     });
     chrome.storage.onChanged.addListener((changes, area) => {
+      if (destroyed) return;
+      if (area === 'session' && (Object.prototype.hasOwnProperty.call(changes, 'diagnosticAutoRecords') ||
+          Object.prototype.hasOwnProperty.call(changes, 'diagnosticAutoCaptureStopped'))) scheduleHomeRefresh();
       if (area !== 'local') return;
       if (fullPage && changes.theme) applyTheme(changes.theme.newValue);
-      if (changes.diagnosticTrial) readState();
+      if (Object.keys(changes).some(key => HOME_REFRESH_KEYS.has(key))) scheduleHomeRefresh();
+      if (open && changes.diagnosticTrial) readState();
     });
   } catch (_) {}
 

@@ -41,4 +41,6 @@ jobs:
             /tmp/proxyswitch-auto-recording-*/*.png
             /tmp/proxyswitch-reliability-*/*.png
             /tmp/proxyswitch-experience-*/*.png
+            /tmp/proxyswitch-comfort-*/*.png
+            /tmp/proxyswitch-auto-update-*/*.png
           if-no-files-found: ignore

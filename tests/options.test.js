@@ -6,6 +6,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const SOURCE = fs.readFileSync(path.join(__dirname, '../js/options.js'), 'utf8');
 const configuration = require('../js/configuration.js');
+const routing = require('../js/routing.js');
+const subscriptions = require('../js/subscriptions.js');
 const copy = value => JSON.parse(JSON.stringify(value));
 
 class Element {
@@ -32,8 +34,8 @@ class Element {
 
 function harness(options = {}) {
   const elements = new Map();
-  const selectIds = new Set(['syncProvider', 'themeSelect', 'langSelect', 'editScheme', 'ruleTypeSelect']);
-  const inputIds = new Set(['gitToken', 'davUrl', 'davUser', 'davPass', 'autoSync', 'editName', 'editHost', 'editPort', 'gfwUrlInput', 'ruleAddInput', 'ruleSearch']);
+  const selectIds = new Set(['syncProvider', 'themeSelect', 'langSelect', 'editScheme', 'ruleTypeSelect', 'proxyFallbackDirect', 'autoGfwInterval']);
+  const inputIds = new Set(['gitToken', 'davUrl', 'davUser', 'davPass', 'autoSync', 'editName', 'editHost', 'editPort', 'gfwUrlInput', 'ruleAddInput', 'ruleSearch', 'latencyTestUrl', 'autoGfwEnabled']);
   const element = id => { if (!elements.has(id)) elements.set(id, new Element(id.endsWith('Btn') || ['configurationPreviewConfirm','configurationPreviewCancel'].includes(id) ? 'button' : selectIds.has(id) ? 'select' : inputIds.has(id) ? 'input' : 'div', id)); return elements.get(id); };
   const data = copy({ serverList: [], userRules: [], userWhitelist: [], ...options.data });
   const writes = [], writeCallbacks = [], calls = [], confirms = [], alerts = [];
@@ -42,6 +44,7 @@ function harness(options = {}) {
   const clock = { now: options.now ?? Date.now() };
   class HarnessDate extends Date { static now() { return clock.now; } }
   const messageCallbacks = [];
+  const storageListeners = [];
   const timers = new Map(); let sequence = 0; let latestReader;
   const navigation = ['server', 'rules', 'gfw', 'sync', 'about'].map(target => { const item = new Element('li'); item.dataset.target = target; return item; });
   const mirrors = (options.mirrors || []).map(url => { const item = new Element('button'); item.dataset.url = url; return item; });
@@ -77,7 +80,7 @@ function harness(options = {}) {
       });
     } },
     i18n: { getMessage: key => key },
-    storage: { onChanged: { addListener() {} }, local: {
+    storage: { onChanged: { addListener(listener) { storageListeners.push(listener); } }, local: {
       set(items, callback) {
         writes.push(copy(items));
         writeCallbacks.push(callback);
@@ -92,7 +95,7 @@ function harness(options = {}) {
     } },
   };
   const document = {
-    readyState: 'loading', body: new Element('body'), addEventListener() {}, getElementById: element, createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment'),
+    readyState: 'loading', body: new Element('body'), documentElement: new Element('html'), addEventListener() {}, getElementById: element, createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment'),
     querySelector: selector => selector === '#configurationPreview' && !options.dialog ? null : element(selector.slice(1)),
     querySelectorAll: selector => selector === '.menu-item' ? navigation : selector === '.gfw-mirror-btn' ? mirrors : selector === '.section' ? navigation.map(item => element('section-' + item.dataset.target)) :
       selector.startsWith('#section-sync') ? cloudIds.map(element).filter(control => selector.includes('input') || selector.includes('select') || control.tagName === 'BUTTON') :
@@ -102,15 +105,15 @@ function harness(options = {}) {
     constructor() { latestReader = this; }
     readAsText(file) { this.promise = Promise.resolve().then(() => this.onload({ target: { result: file.content } })); }
   }
-  const context = vm.createContext({ document, window: { addEventListener() {}, location: { hash: '', reload() { stats.pageReloads++; } } }, chrome, ProxySwitchConfiguration: configuration,
+  const context = vm.createContext({ document, window: { addEventListener() {}, location: { hash: '', search: '', reload() { stats.pageReloads++; } } }, chrome, ProxySwitchConfiguration: configuration, ProxySwitchRouting: routing, ProxySwitchSubscriptions: subscriptions,
     PSL: { ...Object.fromEntries(Object.keys(logs).map(level => [level, (...args) => logs[level].push(copy(args))])),
-      clearPageDiagnostics() { stats.pageClears++; } }, console, URL, AbortController, Date: HarnessDate, Set, FileReader, atob, fetch: options.fetch, generateUUID: () => 'new-server-id',
+      clearPageDiagnostics() { stats.pageClears++; } }, console, URL, URLSearchParams, AbortController, Date: HarnessDate, Set, FileReader, atob, fetch: options.fetch, generateUUID: () => 'new-server-id',
     confirm: text => { confirms.push(text); if (options.onConfirm) options.onConfirm(data); return options.confirm !== false; }, alert: text => alerts.push(text),
     setTimeout: (callback, delay) => { const id = ++sequence; timers.set(id, { callback, delay }); return id; }, clearTimeout: id => timers.delete(id),
   });
   vm.runInContext(SOURCE, context);
   vm.runInContext('allData = ' + JSON.stringify(data) + '; configurationBaseline = ' + JSON.stringify(data), context);
-  return { context, data, writes, writeCallbacks, messageCallbacks, calls, confirms, alerts, stats, logs, clock, element, navigation, mirrors, timers, latestReader: () => latestReader,
+  return { context, data, writes, writeCallbacks, messageCallbacks, calls, confirms, alerts, stats, logs, clock, element, navigation, mirrors, timers, storageListeners, latestReader: () => latestReader,
     run: source => vm.runInContext(source, context), flush: async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); },
   };
 }
@@ -447,6 +450,35 @@ test('valid rule import previews additions, duplicates and same-rule conflicts b
   assert.ok(page.confirms[0].includes('new:2,duplicates:2,conflicts:1')); assert.equal(page.writes.length, 0);
 });
 
+test('rule import prepares manual conflict maps once per batch and stops at the first overlap', async () => {
+  const page = harness({ confirm: false, data: { userWhitelist: ['example.com'] } });
+  const prepared = [], limits = [];
+  page.context.ProxySwitchRouting = { ...routing,
+    prepare(config) { prepared.push(config); return routing.prepare(config); },
+    findConflicts(rule, rules, direction, options) { limits.push(options.limit); return routing.findConflicts(rule, rules, direction, options); },
+  };
+  page.run("Object.defineProperty(allData,'gfwDomains',{get(){throw new Error('Subscription must not be read')}}); initRuleModule()");
+  const rules = Array.from({ length: 40 }, (_, index) => `site${index}.example.com`);
+  page.element('ruleFile').onchange({ target: { files: [{ content: JSON.stringify(rules) }], value: 'file' } });
+  await page.latestReader().promise;
+  assert.equal(prepared.length, 1);
+  assert.deepEqual(Object.keys(prepared[0]).sort(), ['userRules', 'userWhitelist']);
+  assert.equal(limits.length, rules.length); assert.ok(limits.every(limit => limit === 1));
+  assert.equal(page.alerts.length, 0); assert.equal(page.confirms.length, 1); assert.equal(page.writes.length, 0);
+});
+
+test('live conflict previews never read subscriptions and cancel clears the obsolete edit warning', () => {
+  const page = harness({ data: { userRules: ['api.example.com'], userWhitelist: ['example.com'] } });
+  page.run("Object.defineProperty(allData,'gfwDomains',{get(){throw new Error('Subscription must not be read')}}); initRuleModule(); renderRuleList()");
+  const row = page.element('ruleListContainer').children[0].children[0];
+  row.querySelector('.btn-edit').click();
+  const input = row.querySelector('.rule-edit-input');
+  input.value = 'other.example.com'; input.listeners.input();
+  assert.equal(page.element('ruleConflictDetails').hidden, false);
+  row.querySelector('.rule-cancel').click();
+  assert.equal(page.element('ruleConflictDetails').hidden, true); assert.equal(page.element('ruleConflictDetails').children.length, 0);
+});
+
 test('rule import confirmation cannot silently apply after another page changes relevant rules', async () => {
   const page = harness({ data: { userRules: ['old.example'] }, onConfirm(data) { data.userRules.push('another-page.example'); } });
   page.run('initRuleModule()');
@@ -472,6 +504,142 @@ test('unavailable proxy status cannot hang the route latency test indefinitely',
   const timer = [...page.timers.values()].find(value => value.delay === 5000); timer.callback();
   await pending;
   assert.equal(page.element('testLatencyBtn').disabled, false); assert.equal(page.element('toast').textContent, 'msgProxyStatusUnavailable');
+});
+
+test('coverage warnings identify parent, child and wildcard rules and preserve the draft through links', () => {
+  const page = harness({ data: { userRules: ['*.service.example'], userWhitelist: ['example.com', 'api.other.example'] } });
+  page.run("customMessages = {txtProxyRuleConflict:{message:'%RULE% %RELATION%'},txtDirectRuleConflict:{message:'%RULE% %RELATION%'}}; initRuleModule()");
+  const warning = page.run("showRuleConflicts('api.example.com')");
+  assert.equal(warning[0].relation, 'parent');
+  const link = page.element('ruleConflictDetails').children[0].children[1];
+  assert.equal(link.href, 'options.html?ruleType=userWhitelist&rule=example.com#rules');
+  assert.equal(link.target, '_blank');
+  assert.equal(page.run("findRuleConflicts('other.example')[0].relation"), 'child');
+  assert.equal(page.run("findRuleConflicts('api.service.example','userWhitelist')[0].rule"), '*.service.example');
+  assert.equal(page.run("findRuleConflicts('api.example.com','tempRules')[0].source"), 'whitelist');
+  assert.equal(page.writes.length, 0);
+});
+
+test('rule deep links select and highlight the exact rule without mutating configuration', () => {
+  const page = harness({ data: { userRules: ['*.service.example'] } });
+  page.run("initNav(); initRuleModule(); window.location.hash='#rules'; window.location.search='?ruleType=userRules&rule=*.service.example'; navigateToOptionsHash()");
+  assert.equal(page.run('currentRuleType'), 'userRules');
+  assert.equal(page.element('ruleSearch').value, '*.service.example');
+  const row = page.element('ruleListContainer').children[0].children[0];
+  assert.match(row.className, /rule-highlight/); assert.equal(row.attributes['aria-current'], 'true');
+  assert.equal(page.writes.length, 0);
+});
+
+test('rule deep links and list switching cannot erase or reinterpret an unsaved rule draft', () => {
+  const page = harness(); page.run('initNav(); initRuleModule()');
+  page.element('ruleAddInput').value = 'my-draft.example';
+  page.run("window.location.hash='#rules'; window.location.search='?ruleType=userWhitelist&rule=example.com'; navigateToOptionsHash()");
+  assert.equal(page.run('currentRuleType'), 'userRules');
+  page.element('ruleTypeSelect').value = 'userWhitelist';
+  page.element('ruleTypeSelect').onchange({ target: page.element('ruleTypeSelect') });
+  assert.equal(page.element('ruleTypeSelect').value, 'userRules');
+  assert.equal(page.element('ruleAddInput').value, 'my-draft.example'); assert.equal(page.writes.length, 0);
+});
+
+test('new install address confirmation checks the displayed active server atomically', async () => {
+  const server = { id: 'default', name: 'Default', scheme: 'SOCKS5', host: '127.0.0.1', port: 1080 };
+  const page = harness({ data: { serverList: [server], activeServerId: 'default', serverSetupPending: true }, beforeSave(_message, data) { data.serverList[0].port = 9999; } });
+  page.run('initServerModule(); renderServerList()');
+  assert.equal(page.element('serverSetupNotice').hidden, false);
+  page.element('confirmServerSetupBtn').click(); await page.flush();
+  assert.equal(page.data.serverSetupPending, true);
+  assert.equal(page.element('toast').textContent, 'msgConfigurationChanged');
+  assert.ok(page.calls[0].expected.serverList); assert.ok(page.calls[0].expected.activeServerId);
+});
+
+test('setup stays pending when saving an unrelated server and clears only on active server save', async () => {
+  const servers = ['active', 'other'].map(id => ({ id, name: id, scheme: 'SOCKS5', host: '127.0.0.1', port: 1080 }));
+  const page = harness({ data: { serverList: servers, activeServerId: 'active', serverSetupPending: true } });
+  page.run("initServerModule(); openServerEdit('other')"); page.element('editPort').value = '1081'; page.element('saveServerItemBtn').click(); await page.flush();
+  assert.equal(page.data.serverSetupPending, true);
+  page.run("openServerEdit('active')"); page.element('editPort').value = '1082'; page.element('saveServerItemBtn').click(); await page.flush();
+  assert.equal(page.data.serverSetupPending, false); assert.equal(page.element('serverSetupNotice').hidden, true);
+  page.run('openServerEdit(null)'); assert.equal(page.element('editPort').value, '1080');
+});
+
+test('fallback defaults to allowed and an explicit saved strict choice acknowledges its draft', async () => {
+  const page = harness(); page.run('initServerModule()');
+  assert.equal(page.element('proxyFallbackDirect').value, 'true'); assert.equal(page.writes.length, 0);
+  page.element('proxyFallbackDirect').value = 'false'; page.element('saveProxyFallbackBtn').click(); await page.flush();
+  assert.equal(page.data.proxyFallbackDirect, false); assert.equal(page.run("isDraft('proxyFallbackDirect')"), false);
+  assert.deepEqual(page.writes[0], { proxyFallbackDirect: false });
+});
+
+test('fallback remains busy through application and a late reply cannot erase a newer draft', async () => {
+  const page = harness({ hangMessage: true }); page.run('initServerModule()');
+  page.element('proxyFallbackDirect').value = 'false'; page.element('saveProxyFallbackBtn').click(); await page.flush();
+  assert.equal(page.element('saveProxyFallbackBtn').disabled, true);
+  assert.equal(page.calls.at(-1).applyIfPac, true);
+  page.element('proxyFallbackDirect').value = 'true'; page.element('saveProxyFallbackBtn').click();
+  assert.equal(page.writes.length, 1);
+  page.messageCallbacks.at(-1)({ success: true, mode: 'pac_script', levelOfControl: 'controlled_by_this_extension', proxyFallbackDirect: false }); await page.flush();
+  assert.equal(page.element('fallbackOperationStatus').textContent, 'msgFallbackApplied');
+  assert.equal(page.element('proxyFallbackDirect').value, 'true'); assert.equal(page.run("isDraft('proxyFallbackDirect')"), true);
+  assert.equal(page.element('saveProxyFallbackBtn').disabled, false);
+});
+
+test('fallback distinguishes inactive, pending and concurrently replaced routing', async () => {
+  for (const [reply, expected] of [
+    [{ success: true, mode: 'direct', proxyFallbackDirect: false }, 'msgFallbackInactive'],
+    [{ success: true, mode: 'pac_script', levelOfControl: 'controlled_by_other_extensions', proxyFallbackDirect: false }, 'msgFallbackInactive'],
+    [{ success: false, error: 'proxy_timeout' }, 'msgFallbackApplyPending'],
+    [{ success: true, mode: 'pac_script', levelOfControl: 'controlled_by_this_extension', proxyFallbackDirect: true }, 'msgFallbackApplyPending'],
+  ]) {
+    const page = harness({ reply: () => reply }); page.run('initServerModule()');
+    page.element('proxyFallbackDirect').value = 'false'; page.element('saveProxyFallbackBtn').click(); await page.flush();
+    assert.equal(page.element('fallbackOperationStatus').textContent, expected);
+    assert.equal(page.data.proxyFallbackDirect, false); assert.equal(page.element('saveProxyFallbackBtn').disabled, false);
+  }
+});
+
+test('fallback refresh timeout keeps saved preference but never claims application from a late reply', async () => {
+  const page = harness({ hangMessage: true }); page.run('initServerModule()');
+  page.element('proxyFallbackDirect').value = 'false'; page.element('saveProxyFallbackBtn').click(); await page.flush();
+  [...page.timers.values()].find(timer => timer.delay === 8000).callback(); await page.flush();
+  assert.equal(page.element('fallbackOperationStatus').textContent, 'msgFallbackApplyPending');
+  page.messageCallbacks.at(-1)({ success: true, mode: 'pac_script', levelOfControl: 'controlled_by_this_extension', proxyFallbackDirect: false }); await page.flush();
+  assert.equal(page.element('fallbackOperationStatus').textContent, 'msgFallbackApplyPending');
+  assert.equal(page.element('saveProxyFallbackBtn').disabled, false);
+});
+
+test('route target rejects insecure or credential-bearing addresses without network requests', async () => {
+  let fetched = 0;
+  const page = harness({ fetch: async () => { fetched++; } }); page.run('initServerModule()');
+  for (const target of ['http://example.com/', 'https://user:secret@example.com/', 'https://example.com/#token', 'file:///secret']) {
+    page.element('latencyTestUrl').value = target; await page.element('testLatencyBtn').click();
+    assert.equal(page.element('toast').textContent, 'msgInvalidTestTarget');
+  }
+  assert.equal(fetched, 0); assert.equal(page.writes.length, 0);
+});
+
+test('opaque route tests are not advertised as HTTP success and omit target secrets from blackbox', async () => {
+  let request;
+  const page = harness({ fetch: async (url, options) => { request = { url, options }; return { type: 'opaque', status: 0 }; } });
+  page.context.chrome.proxy = { settings: { get(_details, callback) { callback({ value: { mode: 'direct' } }); } } };
+  page.run('initServerModule()'); page.element('latencyTestUrl').value = 'https://example.com/check?private=value';
+  await page.element('testLatencyBtn').click();
+  assert.equal(request.url, 'https://example.com/check?private=value'); assert.equal(request.options.credentials, 'omit'); assert.equal(request.options.referrerPolicy, 'no-referrer');
+  assert.equal(page.element('latencyResult').textContent, 'msgRouteOpaque'); assert.equal(page.element('latencyResult').style.color, 'var(--text-sub)');
+  assert.equal(page.data.latencyTestUrl, request.url); assert.equal(page.confirms.length, 0);
+  assert.equal(page.logs.checkpoint.at(-1)[2].outcome, 'opaque'); assert.ok(!JSON.stringify(page.logs).includes('private=value'));
+  assert.equal(page.calls.some(call => /SET_MODE|REFRESH_PROXY/.test(call.type)), false);
+});
+
+test('route failures keep structured evidence without generating console-error severity', async () => {
+  for (const name of ['TypeError', 'AbortError']) {
+    const page = harness({ fetch: async () => { const error = new Error('private target'); error.name = name; throw error; } });
+    page.context.chrome.proxy = { settings: { get(_details, callback) { callback({ value: { mode: 'pac_script' } }); } } };
+    page.run('initServerModule()'); await page.element('testLatencyBtn').click();
+    assert.equal(page.element('latencyResult').textContent, name === 'AbortError' ? 'msgRouteTestTimeout' : 'msgRouteTestFailed');
+    assert.equal(page.logs.error.length, 0); assert.equal(page.logs.warn.length, 0);
+    assert.equal(page.logs.checkpoint.at(-1)[2].outcome, name === 'AbortError' ? 'timeout' : 'connection_failed');
+    assert.equal(page.element('testLatencyBtn').disabled, false);
+  }
 });
 
 test('navigation supports Enter and Space without relying on mouse-only li actions', () => {
@@ -704,13 +872,150 @@ test('a newer source saved during a GFW download is not overwritten by the old f
   assert.equal(page.element('gfwOperationStatus').textContent, 'msgConfigurationChanged');
 });
 
-test('a download saves its source draft before fetching and only reports success after data commit', async () => {
+test('a subscription download stages changes without saving its URL draft or active domains', async () => {
   const page = harness({ fetch: async () => ({ ok: true, text: async () => '||proxy.example' }) }); page.run('initGfwModule()');
   page.element('gfwUrlInput').value = 'https://draft.example/list.txt';
   await page.element('updateGfwBtn').click(); await page.flush();
+  assert.equal(page.data.gfwlistUrl, undefined); assert.equal(page.data.gfwDomains, undefined); assert.equal(page.writes.length, 0);
+  assert.equal(page.element('gfwUpdatePreview').hidden, false); assert.equal(page.element('gfwOperationStatus').textContent, 'subReady');
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
   assert.equal(page.data.gfwlistUrl, 'https://draft.example/list.txt'); assert.deepEqual(page.data.gfwDomains, ['proxy.example']);
-  assert.equal(page.writes.length, 2); assert.equal(page.element('updateGfwBtn').disabled, false);
+  assert.equal(page.writes.length, 1); assert.equal(page.element('updateGfwBtn').disabled, false);
+  assert.equal(page.data.gfwPrevious, null); assert.equal(page.element('gfwUpdatePreview').hidden, true);
   assert.equal(page.element('gfwOperationStatus').textContent, 'msgUpdateSuccess');
+});
+
+test('automatic subscriptions start disabled and cannot grant scheduled requests to a source draft', async () => {
+  const page = harness(); page.run('initGfwModule()');
+  assert.equal(page.element('autoGfwEnabled').checked, false);
+  assert.equal(page.element('autoGfwInterval').value, '24');
+  assert.equal(page.element('autoGfwCheckBtn').disabled, true);
+  page.element('gfwUrlInput').value = 'https://draft.example/list';
+  page.element('autoGfwEnabled').checked = true;
+  await page.element('autoGfwSaveBtn').click(); await page.flush();
+  assert.equal(page.writes.length, 0); assert.equal(page.calls.length, 0);
+  assert.equal(page.element('autoGfwOperationStatus').textContent, 'autoGfwSaveSourceFirst');
+  assert.equal(page.element('gfwUrlInput').value, 'https://draft.example/list');
+});
+
+test('automatic subscription saves compare the saved URL and confirm the worker schedule without saving another URL draft', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://saved.example/list' }, reply: () => ({ success: true, enabled: true, intervalHours: 12,
+    status: { result: 'idle', nextCheckAt: 1234 } }) }); page.run('initGfwModule()');
+  page.element('gfwUrlInput').value = 'https://unfinished.example/list';
+  page.element('autoGfwEnabled').checked = true; page.element('autoGfwInterval').value = '12';
+  await page.element('autoGfwSaveBtn').click(); await page.flush();
+  assert.deepEqual(page.writes, [{ gfwAutoUpdate: true, gfwUpdateIntervalHours: 12 }]);
+  assert.deepEqual(page.calls[0].expected.gfwlistUrl, { exists: true, value: 'https://saved.example/list' });
+  assert.deepEqual(page.calls.map(call => call.type), ['SAVE_CONFIGURATION', 'GFW_AUTO_RESCHEDULE']);
+  assert.equal(page.element('autoGfwOperationStatus').textContent, 'autoGfwSaved');
+  assert.equal(page.element('gfwUrlInput').value, 'https://unfinished.example/list');
+  assert.equal(page.element('autoGfwCheckBtn').disabled, false);
+});
+
+test('automatic subscription feedback distinguishes stored preferences from an unconfirmed or superseded schedule', async () => {
+  for (const reply of [{ success: false }, { success: true, enabled: false, intervalHours: 24 }]) {
+    const page = harness({ data: { gfwlistUrl: 'https://source.example/list' }, reply: () => reply }); page.run('initGfwModule()');
+    page.element('autoGfwEnabled').checked = true;
+    await page.element('autoGfwSaveBtn').click(); await page.flush();
+    assert.equal(page.data.gfwAutoUpdate, true);
+    assert.equal(page.element('autoGfwOperationStatus').textContent, 'autoGfwScheduleUnconfirmed');
+    assert.equal(page.element('autoGfwSaveBtn').disabled, false);
+  }
+});
+
+test('automatic status changes preserve drafts and a staged manual-preview baseline', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://source.example/list', gfwAutoUpdate: true, gfwDomains: ['old.example'], ruleCount: 1 },
+    fetch: async () => ({ ok: true, text: async () => 'new.example' }) }); page.run('initGfwModule()');
+  await page.element('updateGfwBtn').click();
+  page.element('autoGfwInterval').value = '6';
+  page.storageListeners[0]({ gfwUpdateIntervalHours: { newValue: 168 }, gfwDomains: { newValue: ['foreign.example'] }, gfwAutoUpdateStatus: { newValue: { result: 'updated', checkedAt: 10 } } }, 'local');
+  assert.equal(page.element('autoGfwInterval').value, '6');
+  assert.deepEqual(copy(page.run('configurationBaseline.gfwDomains')), ['old.example']);
+  assert.equal(page.element('autoGfwStatus').textContent, 'autoGfwUpdated');
+  assert.equal(page.element('gfwUpdatePreview').hidden, false);
+});
+
+test('check now waits for saved preferences and renders safe scheduled result metadata', async () => {
+  const page = harness({ data: { gfwAutoUpdate: true, gfwlistUrl: 'https://source.example/list' }, reply: () => ({ success: true,
+    status: { result: 'review_required', checkedAt: 100, nextCheckAt: 200 } }) }); page.run('initGfwModule()');
+  page.element('autoGfwInterval').value = '6';
+  await page.element('autoGfwCheckBtn').click();
+  assert.equal(page.calls.length, 0); assert.equal(page.element('autoGfwOperationStatus').textContent, 'autoGfwSaveSettingsFirst');
+  page.element('autoGfwInterval').value = '24';
+  await page.element('autoGfwCheckBtn').click();
+  assert.deepEqual(page.calls.map(call => call.type), ['GFW_AUTO_CHECK']);
+  assert.equal(page.element('autoGfwStatus').textContent, 'autoGfwReviewRequired');
+  assert.equal(page.writes.length, 0);
+  assert.equal(page.logs.error.length, 0);
+});
+
+test('canceling a staged subscription leaves source, active rules and previous snapshot untouched', async () => {
+  const initial = { gfwlistUrl: 'https://old.example/list', gfwDomains: ['old.example'], ruleCount: 1, lastUpdate: 'old' };
+  const page = harness({ data: initial, fetch: async () => ({ ok: true, text: async () => '||new.example' }) });
+  page.run('initGfwModule()'); page.element('gfwUrlInput').value = 'https://draft.example/list';
+  await page.element('updateGfwBtn').click(); await page.element('cancelGfwPreviewBtn').click();
+  assert.equal(page.writes.length, 0); assert.deepEqual(page.data.gfwDomains, ['old.example']);
+  assert.equal(page.element('gfwUrlInput').value, 'https://draft.example/list'); assert.equal(page.element('gfwUpdatePreview').hidden, true);
+});
+
+test('applying a subscription preserves a newer URL draft and atomically saves previous valid cache', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://old.example/list', gfwDomains: ['old.example'], ruleCount: 1, lastUpdate: 'old' },
+    fetch: async () => ({ ok: true, text: async () => '||new.example' }) });
+  page.run('initGfwModule()'); page.element('gfwUrlInput').value = 'https://new.example/list';
+  await page.element('updateGfwBtn').click();
+  page.element('gfwUrlInput').value = 'https://next-draft.example/list';
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.equal(page.writes.length, 1); assert.deepEqual(page.data.gfwPrevious.domains, ['old.example']);
+  assert.equal(page.data.gfwPrevious.url, 'https://old.example/list'); assert.equal(page.data.gfwlistUrl, 'https://new.example/list');
+  assert.equal(page.element('gfwUrlInput').value, 'https://next-draft.example/list');
+  const expected = page.calls.find(call => call.type === 'SAVE_CONFIGURATION').expected;
+  assert.deepEqual(Object.keys(expected).sort(), subscriptions.KEYS.slice().sort());
+});
+
+test('foreign cache changes after preview are rejected by backend CAS without losing preview or drafts', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://old.example/list', gfwDomains: ['old.example'], ruleCount: 1, lastUpdate: 'old' },
+    fetch: async () => ({ ok: true, text: async () => '||new.example' }) });
+  page.run('initGfwModule()'); await page.element('updateGfwBtn').click();
+  page.data.gfwDomains = ['foreign.example'];
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.deepEqual(page.data.gfwDomains, ['foreign.example']); assert.equal(page.data.gfwPrevious, undefined);
+  assert.equal(page.element('gfwUpdatePreview').hidden, false); assert.equal(page.element('gfwOperationStatus').textContent, 'msgConfigurationChanged');
+});
+
+test('failed subscription commit never changes cache or fabricates a previous snapshot', async () => {
+  const page = harness({ failWrite: true, data: { gfwDomains: ['old.example'], ruleCount: 1 }, fetch: async () => ({ ok: true, text: async () => 'new.example' }) });
+  page.run('initGfwModule()'); await page.element('updateGfwBtn').click(); await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.deepEqual(page.data.gfwDomains, ['old.example']); assert.equal(page.data.gfwPrevious, undefined);
+  assert.equal(page.element('gfwUpdatePreview').hidden, false);
+});
+
+test('restore uses a preview, preserves unrelated rules/mode, and offers the displaced current version', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://now.example/list', gfwDomains: ['current.example'], ruleCount: 1, lastUpdate: 'today', mode: 'auto', userRules: ['manual.example'],
+    gfwPrevious: { version: 1, domains: ['previous.example'], url: 'https://before.example/list', lastUpdate: 'yesterday', createdAt: 1 } } });
+  page.run('initGfwModule()'); assert.equal(page.element('restoreGfwBtn').hidden, false);
+  page.element('gfwUrlInput').value = 'https://unfinished.example/list';
+  await page.element('restoreGfwBtn').click(); assert.equal(page.writes.length, 0);
+  assert.equal(page.element('gfwUpdatePreviewTitle').textContent, 'subRestoreTitle');
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.deepEqual(page.data.gfwDomains, ['previous.example']); assert.deepEqual(page.data.gfwPrevious.domains, ['current.example']);
+  assert.equal(page.data.lastUpdate, 'yesterday'); assert.equal(page.data.mode, 'auto'); assert.deepEqual(page.data.userRules, ['manual.example']);
+  assert.equal(page.element('gfwUrlInput').value, 'https://unfinished.example/list');
+});
+
+test('network and malformed subscription failures stay out of console errors and retain valid cache', async () => {
+  for (const fetch of [async () => { throw new TypeError('Failed to fetch https://private.example/token'); }, async () => ({ ok: true, text: async () => '<html>sign in' })]) {
+    const page = harness({ data: { gfwDomains: ['old.example'], ruleCount: 1 }, fetch }); page.run('initGfwModule()');
+    await page.element('updateGfwBtn').click();
+    assert.equal(page.writes.length, 0); assert.deepEqual(page.data.gfwDomains, ['old.example']); assert.equal(page.logs.error.length, 0);
+    assert.ok(!JSON.stringify(page.logs).includes('private.example')); assert.equal(page.element('updateGfwBtn').disabled, false);
+  }
+});
+
+test('restore refreshes a pristine source field to the restored address', async () => {
+  const page = harness({ data: { gfwlistUrl: 'https://now.example/list', gfwDomains: ['current.example'], ruleCount: 1, lastUpdate: 'today',
+    gfwPrevious: { version: 1, domains: ['previous.example'], url: 'https://before.example/list', lastUpdate: 'yesterday', createdAt: 1 } } });
+  page.run('initGfwModule()'); await page.element('restoreGfwBtn').click(); await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.equal(page.element('gfwUrlInput').value, 'https://before.example/list'); assert.equal(page.run("isDraft('gfwUrlInput')"), false);
 });
 
 test('language changes with no unsaved drafts reload after acknowledgement', async () => {

@@ -252,7 +252,7 @@
     }
     function domainCount() { let count = 0; for (const ctx of contexts.values()) count += ctx.rows.size; return count; }
     function emptyRow(host) {
-      return { host, count: 0, completed: 0, failed: 0, httpErrors: 0, pending: 0, unconfirmed: 0, types: [], lastStatus: null, error: null, stale: false };
+      return { host, count: 0, completed: 0, failed: 0, httpErrors: 0, pending: 0, unconfirmed: 0, types: [], lastStatus: null, error: null, stale: false, lastResult: null, lastResultAt: null, lastHttpErrorStatus: null };
     }
     function expire(stamp) {
       let changed = false;
@@ -455,7 +455,10 @@
         const row = ctx.rows.get(item.host);
         if (!row) return;
         if (details.statusCode !== null) row.lastStatus = details.statusCode;
-        if (details.statusCode >= 400 && !item.httpError) { row.httpErrors++; item.httpError = true; }
+        if (details.statusCode >= 400 && !item.httpError) {
+          row.httpErrors++; item.httpError = true; row.lastHttpErrorStatus = details.statusCode;
+          row.lastResult = 'http_error'; row.lastResultAt = details.observedAt;
+        }
         // The WebSocket upgrade completes the observable HTTP handshake.
         const upgrade = details.kind === 'headers' && item.type === 'websocket' && details.statusCode === 101;
         if (upgrade || ['done', 'redirect', 'error'].includes(details.kind)) {
@@ -465,6 +468,8 @@
             if (canceled(details.error)) row.unconfirmed++;
             else { row.failed++; row.error = details.error; }
           } else row.completed++;
+          row.lastResult = details.kind === 'error' ? canceled(details.error) ? 'unconfirmed' : 'network_error' : item.httpError ? 'http_error' : details.statusCode >= 100 && details.statusCode < 400 ? 'success' : 'unconfirmed';
+          row.lastResultAt = details.observedAt;
         }
       }
       touch(ctx, Math.max(ctx.session.updatedAt, details.observedAt));
@@ -527,6 +532,9 @@
           row.lastStatus = Number.isInteger(item.lastStatus) && item.lastStatus >= 100 && item.lastStatus <= 599 ? item.lastStatus : null;
           row.error = errorOf(item.error) === item.error ? item.error : null;
           row.stale = item.stale === true;
+          row.lastResult = ['success', 'http_error', 'network_error', 'unconfirmed'].includes(item.lastResult) ? item.lastResult : null;
+          row.lastResultAt = Number.isFinite(item.lastResultAt) && item.lastResultAt >= value.startedAt && item.lastResultAt <= now() ? item.lastResultAt : null;
+          row.lastHttpErrorStatus = Number.isInteger(item.lastHttpErrorStatus) && item.lastHttpErrorStatus >= 400 && item.lastHttpErrorStatus <= 599 ? item.lastHttpErrorStatus : null;
           ctx.rows.set(row.host, row);
         }
         contexts.set(value.tabId, ctx);
@@ -645,15 +653,20 @@
         return clone(ctx);
       });
     }
-    function reset(tabId) {
+    function reset(tabId, expectedEpoch) {
       return serialize(async () => {
         await ready;
+        const checkEpoch = () => {
+          if (expectedEpoch !== undefined && (!contexts.has(tabId) || contexts.get(tabId).session.id !== expectedEpoch)) fail('session_not_found');
+        };
+        checkEpoch();
         if (!enabled) fail('recorder_disabled');
         if (!await permission()) { stop(); await persistDisabled(); fail('permission_required'); }
         const revision = preferenceRevision;
         const tab = await checkedTab(tabId);
         if (!enabled || revision !== preferenceRevision) fail('recorder_disabled');
-        const ctx = newContext(tabId, tab.hostname);
+        checkEpoch();
+        const ctx = newContext(tabId, tab.hostname, { awaitingMain: true });
         await persist();
         return clone(ctx);
       });

@@ -23,13 +23,15 @@ A Chrome extension for proxy switching, domain routing, and page request diagnos
 
 *   **🛡️ 多模式切换**：支持自动分流 (PAC)、全局代理、直接连接、系统代理四种模式一键切换。
 *   **🤖 智能分流**：
-    *   **GFWList 支持**：一键订阅并更新 GFWList 规则。
+    *   **GFWList 支持**：手动预览更新，或明确开启按计划自动更新。
     *   **自动识别**：根据域名自动判断走代理还是直连。
     *   **代理 / 直连规则**：自定义强制代理域名与强制直连域名（白名单）。
     *   **本站代理 / 本站直连**：弹窗并列提供一键操作，网页仍在加载时也可设置。仅覆盖当前域名及其子域名，规则在自动分流模式下生效。
 *   **舒适的紧凑界面**：保留原 Logo，使用统一线性功能图标；弹窗、设置及诊断页支持浅色、深色与实时跟随系统。弹窗首屏突出当前域名、模式和本站两项主要操作；路线图标、彩色域名与详情按钮同一行显示，颜色对应工具栏的规则来源，“更多”按列表展开次要操作。重要提醒仍直接显示。规则可明确编辑、保存或取消，删除后可撤销；失败提示持续显示，未保存的表单草稿不会被后台更新冲掉。
 *   **🔎 当前页面请求诊断**：首次明确开启后，自动记录普通标签页当前页面的 HTTP/HTTPS 请求及 WebSocket（WS/WSS）连接握手。之后点击“页面请求”即可查看已有域名、规则线路及错误，无需每次先采集或强制刷新。勾选域名可一键添加代理/直连规则，并撤销本次新增条目；临时试用为可选操作。记录默认关闭，仅在本机短期保留，不读取实时消息内容，也不自动添加规则。
 *   **🧰 故障黑匣子**：记录扩展启动、弹窗和代理应用的关键阶段，设置页可复制诊断报告，便于排查扩展自身的故障。
+*   **规则查询与整理**：在规则管理展开“查询域名规则”，输入任意域名或网站地址，查看预计线路、优先命中与被覆盖的规则，不必先访问网站。规则可手动填写备注、分组并按组或备注搜索；分组用于管理，不改变域名规则对所有网页生效的范围。
+*   **订阅自动更新与保护**：自动更新默认关闭；保存规则源后可选择每 6、12、24 小时或 7 天检查，默认 24 小时。正常改动自动应用并保留上一版，异常下载保留现有规则，大幅删除或替换留待手动预览确认。也可始终使用“下载并预览”，查看新增、删除、保留数量及跳过条目后再应用。解析支持域名规则，不支持的复杂语法会计数说明，不静默扩大覆盖范围。
 *   **☁️ 云端备份**：
     *   支持 **GitHub Gist** 备份（推荐，免费且稳定）。
     *   支持 **WebDAV** 备份（坚果云、Nextcloud 等）。
@@ -66,6 +68,8 @@ ProxySwitch/
 │   ├── configuration.js      # 导入与备份配置校验
 │   ├── configuration-store.js # 共享配置写入队列
 │   ├── cloud-sync.js         # 备份、恢复预览与本地撤销
+│   ├── subscriptions.js      # 订阅解析、差异预览与上一版
+│   ├── subscription-updater.js # 明确开启后的订阅自动更新
 │   ├── background.js         # 后台与代理设置
 │   ├── popup.js
 │   ├── options.js
@@ -110,12 +114,18 @@ ProxySwitch/
 
 **更新已有的本地安装：** 下载新版并解压，将新版文件覆盖到原先加载的目录，再到 `chrome://extensions/` 点击 ProxySwitch 的重新加载按钮。使用 Git 克隆安装的用户可更新仓库后重新加载。保留原目录和已安装的扩展即可沿用配置；更新前也可在设置页备份规则或配置。
 
+### 版本规则
+
+版本号统一为三段：功能更新使用 `7.16.0`、`7.17.0`，小修复使用 `7.16.1`、`7.16.2`，不补前导零。按正式发布递增，同一待发布版本可合并多次修改；已发布版本号不重复使用。扩展、GitHub Release、安装包与更新说明保持一致。
+
 ### 📖 使用说明
 
 1.  **配置服务器**：
     *   安装后，点击扩展图标或右键选择“选项”。
     *   进入“服务器配置”，添加你的 SOCKS5 或 HTTP 代理服务器地址。
-    *   选择要使用的服务器；“测试当前线路”检查浏览器当前线路到测试目标的连通情况，不会单独测量列表中各服务器的延迟。
+    *   首次安装提供 `SOCKS5 127.0.0.1:1080` 示例配置；请确认它与代理软件实际的协议和监听端口一致。确认配置不代表通过连通性测试；升级不会覆盖现有服务器。
+    *   展开“测试当前线路”可填写 HTTPS 测试地址，查看测试时的浏览器模式、目标及结果。测试仅在点击后发起，不切换模式，也不会单独测量代理服务器延迟；无法读取响应状态时不会宣称 HTTP 成功。
+    *   高级设置可选择自动模式的代理失败后是否允许直连。默认允许；关闭后只有命中代理的请求去掉直连后备项，不影响白名单、本地地址和默认直连。它不控制 Clash 内部分流，也不保证整个设备的线路或实际出口 IP。
 
 2.  **切换模式**：
     *   点击浏览器右上角的扩展图标打开 Popup 面板。
@@ -133,7 +143,7 @@ ProxySwitch/
     *   “本站直连”适用于当前域名及其子域名；移除本站直连不会删除原有代理规则。如果只有本站直连规则，点击“本站代理”可一次替换；若存在上级直连规则，请进入规则管理调整，避免影响其他网站。
     *   域名规则在自动分流模式下生效。白名单优先于代理规则，本地地址优先直连；可在“规则管理”中处理已有规则及冲突。
     *   规则列表提供明确的编辑、保存和取消按钮，支持 Enter 保存、Esc 取消；删除或清空后可撤销最近一次操作。若列表已被其他页面改动，不会用旧记录覆盖新配置。
-    *   订阅地址输入后点击“保存地址”，或点击“下载并解析规则”保存地址并更新规则；输入过程中不会逐字保存或打断焦点。
+    *   订阅地址输入后点击“保存地址”；手动更新可点击“下载并预览”，查看差异后再确认应用。输入过程中不会逐字保存或打断焦点。
 
 4.  **云端备份**：
     *   在设置页面的“云端备份”中，填入 GitHub Token 或 WebDAV 信息即可备份/恢复配置。
@@ -143,6 +153,16 @@ ProxySwitch/
     *   打开“设置 → 通用设置”，选择语言及跟随系统、浅色或深色主题。
     *   语言选择优先于浏览器默认语言；例如 Chrome 使用英文时，仍可将插件设置为简体中文。
     *   如果其他栏目还有未保存草稿，切换语言会先保存选择并提示刷新，不会直接丢弃输入；先保存或取消草稿，再刷新应用新语言。
+
+### GFWList 自动更新
+
+自动更新默认关闭。先在 GFWList 页面填写并保存您信任的 HTTP/HTTPS 规则源，再展开“自动更新”，开启并保存检查间隔：6 小时、12 小时、24 小时或 7 天，默认 24 小时。开启后无需保持设置页打开；可用“立即检查”主动检查已保存的源。开关、间隔和运行状态仅存本机，不参加配置导出或云备份。
+
+正常差异自动应用并保留一份被替换的订阅，供“恢复上一版”预览和恢复；域名没有变化时不替换这份快照或更新原订阅时间。空列表、非法内容、超大响应和网络失败都不会替换现有规则。规则明显减少，或原列表至少有 20 条且删除达到 25%（包括总数相同但大量替换）的更新会保留旧列表，提示您手动下载并预览确认。手动更新预览仍然可用。
+
+检查失败后会逐步延长重试间隔。浏览器完全退出时不会执行；重新启动或设备唤醒后安排补检，不会逐次补跑所有错过的周期。浏览器调度可能延后，因此显示的下次检查时间不是精确执行承诺。下载沿用当前浏览器线路，可能经过既有代理；自动更新不能保证规则源或代理始终可达，也不会替您切换代理模式。
+
+后台订阅请求不携带 Cookie 或 Referrer。故障日志只记录安全的结果类别，不记录规则内容或完整订阅 URL；本机状态只含结果、时间、数量和用于调度关联的源指纹。订阅源地址本身仍遵循原有配置备份行为，详情见[隐私政策](Privacy.md)。
 
 ### 图标含义
 
@@ -162,6 +182,10 @@ ProxySwitch/
 ### 🔎 排查页面的跨域请求
 
 页面可能同时使用主站、验证码、登录、接口及静态资源等多个域名。自动分流按每个请求的目标域名匹配规则，不会让第三方域名自动跟随主站。
+
+可搜索域名或单独查看 WebSocket；错误详情提供简短解释和原始代码。首页显示本轮曾异常的域名数量，旧记录不计入；后续观察到成功响应时给予中性提示，累计异常仍保留。添加后可主动点击“刷新验证”，开启新一轮记录并在原有 10 分钟期限内保留本次安全撤销；普通导航不会继承该入口。请求成功或握手结束不等同于网站业务恢复。
+
+父子域名及通配符的相反规则会显示覆盖提示；从弹窗或冲突提示进入管理，可直接定位对应列表中的规则。提示不会自动删除规则。
 
 1. 在普通 HTTP/HTTPS 页面打开扩展，点击“页面请求”。首次点击“开启自动记录”，阅读页面内的观察范围及本机保留说明，并允许可选的请求观察权限。默认关闭；升级前已经授予该权限的用户也需明确开启，不会静默扩大观察范围。无痕及浏览器内部页面不支持。
 2. 开启后正常使用网页，扩展会分别记录各普通标签页当前页面的新请求；之后打开“页面请求”即可看到记录。开启和查看不会自动刷新网页或切换代理模式。开启前的请求无法补查，已有 WebSocket 连接需重新连接才能观察握手；需要时可自行点击“刷新网页”。详细页始终查看原标签页，不将自身作为记录目标。
@@ -205,7 +229,7 @@ ProxySwitch/
 | `proxy` | 切换浏览器代理模式、应用所选服务器与 PAC 分流规则 |
 | `storage` | 本地保存服务器、规则、界面偏好及诊断摘要 |
 | `tabs` | 获取当前页面域名、关联各标签页当前页面的记录，并在用户操作时刷新或返回原页面 |
-| `alarms` | 清理到期的页面摘要、未确认请求、试用及恢复预览，结束兼容手动采集，并检查用户开启的自动备份待上传状态 |
+| `alarms` | 按用户开启的计划检查并更新已保存规则源，清理到期摘要、未确认请求、试用及恢复预览，结束兼容手动采集，并检查自动备份待上传状态 |
 | `webRequest`（可选） | 首次开启时申请；仅在明确开启自动记录后只读观察普通标签页当前页面的请求，也支持用户发起的兼容手动采集 |
 | HTTP/HTTPS/WS/WSS 主机访问 | HTTP/HTTPS 用于订阅、测试与备份；四种协议配合可选请求观察权限，在用户开启诊断后观察请求及实时连接握手 |
 
@@ -216,7 +240,7 @@ ProxySwitch/
 **Chrome 商店权限理由与披露：**
 
 * `webRequest`：用于用户明确开启的“页面请求”分流诊断，只读观察普通标签页的 HTTP/HTTPS 请求与 WS/WSS 握手，将域名、资源类型、计数、状态和错误汇总为短期本机记录，帮助用户发现第三方连接问题并自行添加代理或直连规则。不读取 Cookie、正文或实时消息，不拦截/修改请求，不上传观察记录。可随时关闭；已有权限并不会自动开启记录。
-* `alarms`：用于清理到期的本机请求摘要及未确认状态、结束手动采集、到期诊断试用和恢复预览，并检查用户已开启的自动备份待上传状态；不自行开启请求观察，也不用于持续唤醒后台。
+* `alarms`：用于在用户明确开启订阅自动更新后，按所选间隔检查已保存的 HTTP/HTTPS 规则源、失败后延迟重试及恢复错过的检查；同时清理到期的本机请求摘要和未确认状态、结束手动采集、到期诊断试用和恢复预览，并检查用户已开启的自动备份待上传状态。自动更新默认关闭，沿用已有 `alarms` 权限，不新增权限；定时任务不自行开启请求观察，也不持续保持后台运行。
 * 商店“隐私权规范”、功能介绍及隐私政策应一致披露上述本机浏览活动处理，不能因“不上传”而声明“不访问用户数据”。政策链接使用本仓库的 `Privacy.md`。此说明用于准备审核材料，不代表 Chrome 商店保证批准。
 
 ---
@@ -231,11 +255,13 @@ Requires Chrome 95 or later. The extension manages the browser's proxy settings;
 
 *   **🛡️ Multi-Mode Switching**: One-click switching between Auto Switch (PAC), Global Proxy, Direct Connection, and System Proxy modes.
 *   **🤖 Smart Routing**:
-    *   **GFWList Support**: Subscribe to and update GFWList rules with one click.
+    *   **GFWList Support**: Preview updates manually or explicitly enable scheduled automatic updates.
     *   **Auto Detection**: Automatically decides whether to proxy or connect directly based on the domain.
     *   **Proxy / Direct Rules**: Custom forced-proxy domains and forced-direct domains (the direct list).
     *   **Proxy / Direct for This Site**: Side-by-side popup actions remain available while a page is loading. Rules cover only the current hostname and its subdomains and apply in Auto mode.
 *   **Comfortable, Compact Interface**: The original logo is retained, with consistent line icons for actions. Popup, Options, and diagnostics share Light, Dark, and live System themes. The popup highlights the current hostname, mode, and two main site actions. The route icon, colored hostname, and details control share one row, using colors corresponding to the toolbar's rule sources; **More** expands secondary actions as a list. Important warnings remain visible. Rules have explicit edit/save/cancel controls and deletion undo. Failures remain visible, and background updates do not erase unsaved form drafts.
+*   **Rule Queries and Organization**: Expand the domain-rule query in rule management to check any domain or website address locally. Inspect predicted routing, the first match, and lower-priority rules without visiting the site. Add notes and groups explicitly, filter by group, and search notes. Groups organize rules; domain rules still apply across websites.
+*   **Automatic and Protected Subscription Updates**: Automatic updates are off by default. After saving a source, choose checks every 6, 12, or 24 hours, or 7 days; the default is 24 hours. Ordinary changes apply automatically with one previous version retained. Invalid downloads preserve existing rules, while substantial deletion or replacement requires manual preview. Manual download-and-preview remains available, showing added/removed/retained counts and skipped entries before you apply. Domain rules are supported; unsupported complex syntax is reported rather than silently broadened.
 *   **🔎 Page Request Diagnostics**: Explicitly enable automatic recording once to observe HTTP/HTTPS requests and WebSocket (WS/WSS) handshakes from the current pages of normal tabs. Afterwards, open **Page requests** to inspect already-recorded domains, predicted rule routes, and errors without starting a capture or forcing a reload each time. Select domains to add proxy/direct rules in one click, with undo for new entries and optional temporary trials. Recording is off by default; short-lived records stay on your device, real-time messages are not read, and rules are never added automatically.
 *   **🧰 Fault Black Box**: Records key extension startup, popup, and proxy-application milestones. Copy a diagnostic report from Options to help troubleshoot extension failures.
 *   **☁️ Cloud Backup**:
@@ -274,6 +300,8 @@ ProxySwitch/
 │   ├── configuration.js      # Import and backup validation
 │   ├── configuration-store.js # Shared configuration mutation queue
 │   ├── cloud-sync.js         # Backup, restore preview and local undo
+│   ├── subscriptions.js      # Subscription parsing, differences and previous version
+│   ├── subscription-updater.js # Opt-in scheduled subscription updates
 │   ├── background.js         # Background and proxy settings
 │   ├── popup.js
 │   ├── options.js
@@ -318,12 +346,18 @@ For installation from GitHub, use your browser's **Load unpacked** option:
 
 **Update an existing unpacked installation:** Download and extract the new release, copy its files into the directory originally loaded, then click ProxySwitch's reload button on `chrome://extensions/`. Git installations can update the repository and reload the extension. Keeping the original directory and installed extension preserves its settings; you can also back up rules or configuration in Options before updating.
 
+### Versioning
+
+Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and maintenance releases such as `7.16.1` and `7.16.2`, without leading zeros. Increment per published release, not per edit; combine unreleased changes and never reuse a published version number. Keep the extension, GitHub Release, package, and changelog aligned.
+
 ### 📖 Usage
 
 1.  **Configure Server**:
     *   After installation, click the extension icon or right-click and select "Options".
     *   Go to "Server Configuration" and add your SOCKS5 or HTTP proxy server.
-    *   Select the server to use. **Test Current Route** checks the browser's current route to the test target; it does not independently measure the listed servers' latency.
+    *   New installations include a sample `SOCKS5 127.0.0.1:1080` configuration. Confirm the protocol and port used by your proxy application. Confirming configuration is not a connectivity test; upgrades retain existing servers.
+    *   Expand **Test Current Route** to choose an HTTPS target and see the browser mode, target, and outcome. Tests run only on click, never switch modes, and do not independently measure proxy-server latency. An unreadable response status is not presented as confirmed HTTP success.
+    *   Advanced settings let you choose whether Auto mode may fall back to direct after a proxy failure. The default preserves existing behavior. Disabling fallback affects proxy-matched routes only; direct-list, local, and default-direct routes remain available. It does not control Clash's internal routing or guarantee a device-wide route or actual exit IP.
 
 2.  **Switch Modes**:
     *   Click the extension icon to open the Popup panel.
@@ -341,7 +375,7 @@ For installation from GitHub, use your browser's **Load unpacked** option:
     *   Direct-list entries cover the hostname and its subdomains. Removing the site's direct entry preserves existing proxy rules. **Proxy for this site** can replace an exact direct entry in one operation. An inherited parent direct rule must be adjusted in Rule Management to avoid silently affecting other sites.
     *   Domain rules apply in Auto mode. The direct list takes priority over proxy rules, and local addresses bypass the proxy first. Manage existing rules and conflicts in **Rule Management**.
     *   Rule lists provide explicit edit/save/cancel controls, including Enter to save and Esc to cancel. Undo the latest deletion or clear operation; changes made by another page are not overwritten by an old snapshot.
-    *   After entering a subscription URL, choose **Save address**, or **Download & Parse** to save it and update the rules. Typing does not save each keystroke or interrupt focus.
+    *   After entering a subscription URL, choose **Save address**. For a manual update, choose **Download & Preview**, inspect the differences, then apply explicitly. Typing does not save each keystroke or interrupt focus.
 
 4.  **Cloud Backup**:
     *   In the Options page under "Cloud Backup", enter your GitHub Token or WebDAV details to backup or restore your configuration.
@@ -351,6 +385,16 @@ For installation from GitHub, use your browser's **Load unpacked** option:
     *   Open **Options → General** to select a language and System, Light, or Dark theme.
     *   The extension's language setting overrides the browser default. For example, an English Chrome installation can still display the extension in Simplified Chinese.
     *   If another section contains unsaved drafts, changing the language saves the preference and offers an explicit refresh instead of discarding input. Save or cancel those drafts before refreshing.
+
+### GFWList Automatic Updates
+
+Automatic updates are off by default. Save a trusted HTTP/HTTPS source on the GFWList page, expand **Automatic updates**, then enable and save an interval: 6, 12, or 24 hours, or 7 days; the default is 24 hours. Options does not need to remain open. **Check now** checks the saved source on demand. The preference, interval, and running status stay local and are excluded from configuration export and cloud backups.
+
+Ordinary changes apply automatically, retaining one replaced subscription for **Restore previous version** preview and recovery. An unchanged domain set preserves that snapshot and the subscription's original update time. Empty, invalid, oversized, or failed downloads never replace usable rules. A marked decrease, or deletion of at least 25% of an existing list of 20 or more domains, including a same-sized replacement, preserves the old list and asks you to download a manual preview. Manual preview and application remain available.
+
+Failed checks retry with increasing delays. Checks do not run while the browser is fully closed. Browser startup or device wake schedules a missed check without replaying every missed interval. Browser scheduling may delay execution, so the next-check time is not an exact guarantee. Downloads use the current browser route and may pass through an existing proxy; automatic updating does not guarantee source or proxy availability and does not switch proxy modes.
+
+Background subscription requests omit cookies and referrers. Fault logs contain safe outcome categories, not rule contents or full source URLs. Local status contains outcomes, times, counts, and a source fingerprint used to associate scheduling state. The source URL itself still follows the existing configuration-backup behavior; see the [Privacy Policy](Privacy.md).
 
 ### Toolbar Icon Guide
 
@@ -370,6 +414,10 @@ Icons show the selected mode, or the current page's main-hostname rule result in
 ### 🔎 Diagnose Cross-Domain Page Requests
 
 A page may use separate domains for the main site, challenges, sign-in, APIs, and static resources. Auto mode matches each request's destination domain; third-party domains do not automatically follow the main site's route.
+
+Search domains or filter WebSocket connections; details offer short explanations alongside original error codes. The popup counts domains that had errors in the current round, excluding stale records. Subsequent successful responses receive a neutral indication while cumulative errors remain available. Explicitly choose **Refresh and verify** after adding rules to start a new round while retaining the addition's safe undo within its original 10-minute deadline; ordinary navigation does not inherit that control. A successful request or handshake does not prove the application has recovered.
+
+Opposing parent/child or wildcard rules receive overlap explanations. Management links from the popup and conflict notices select the appropriate list and locate the rule without deleting anything automatically.
 
 1. Open the extension on a normal HTTP/HTTPS page and select **Page requests**. On first use, choose **Enable automatic recording**, review the displayed observation scope and local-retention notice, and allow the optional request-observation permission. Recording is off by default. An earlier permission grant is not consent to automatic recording: upgrading users must explicitly enable it too. Incognito and internal browser pages are excluded.
 2. Use your pages normally. New requests are recorded separately for each normal tab's current page; opening **Page requests** afterwards shows its existing records. Enabling or viewing does not reload the page or switch proxy modes. Earlier requests cannot be recovered, and existing WebSocket connections need a new handshake to be observed. Choose **Reload page** yourself if needed. The detailed view stays bound to the source tab, not its own extension page.
@@ -413,7 +461,7 @@ Cloud operation timings and outcomes are recorded by default, without enabling d
 | `proxy` | Switch browser proxy modes and apply the selected server or PAC rules |
 | `storage` | Store servers, rules, UI preferences, and diagnostic summaries locally |
 | `tabs` | Read current hostnames, associate records with each tab's current page, and reload or return to the source page when requested |
-| `alarms` | Clean up expired page summaries, unconfirmed requests, trials and restore previews, end legacy manual captures, and check pending user-enabled automatic backups |
+| `alarms` | Check and update saved sources on a user-enabled schedule, clean up expired summaries, unconfirmed requests, trials and restore previews, end legacy manual captures, and check pending automatic backups |
 | `webRequest` (optional) | Requested on first enable; read-only observation of normal tabs' current-page requests only after explicit consent to automatic recording, plus user-initiated legacy manual captures |
 | HTTP/HTTPS/WS/WSS host access | HTTP/HTTPS supports subscriptions, tests, and backups; all four schemes support request/handshake observation after the user enables diagnostics |
 
@@ -424,7 +472,7 @@ Automatic recording uses existing permissions without adding `webRequestBlocking
 **Chrome Web Store permission justifications and disclosure:**
 
 * `webRequest`: Supports the user-enabled **Page requests** routing-diagnostics feature by observing HTTP/HTTPS requests and WS/WSS handshakes on normal tabs read-only. Destination domains, resource types, counts, statuses and errors become short-lived local summaries, helping users identify third-party connection issues and choose their own proxy/direct rules. Cookies, bodies and real-time messages are not read; requests are not intercepted or modified and observed records are not uploaded. Users can disable recording anytime. A prior permission grant does not enable it.
-* `alarms`: Cleans up expired local request summaries and unconfirmed states, ends legacy manual captures, expires diagnostic trials and restore previews, and checks pending uploads for user-enabled automatic backup. It does not independently enable observation or keep the background continuously awake.
+* `alarms`: After the user explicitly enables subscription auto-update, checks their saved HTTP/HTTPS source at the selected interval, schedules delayed retries, and recovers missed checks. It also cleans up expired local request summaries and unconfirmed states, ends legacy manual captures, expires diagnostic trials and restore previews, and checks pending uploads for user-enabled automatic backup. Subscription auto-update is off by default and uses the existing `alarms` permission without adding permissions. Alarms do not independently enable request observation or keep the background continuously running.
 * The Store's **Privacy practices**, feature description and privacy policy should consistently disclose this local processing of browsing activity. Local-only processing is not a basis for declaring that no user data is accessed. Use this repository's `Privacy.md` as the policy link. This text supports review preparation and does not guarantee Store approval.
 
 ---

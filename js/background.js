@@ -96,6 +96,13 @@ try {
   console.error('[ProxySwitch] Request diagnostics unavailable', error);
 }
 
+try {
+  importScripts('subscriptions.js');
+  importScripts('subscription-updater.js');
+} catch (error) {
+  console.error('[ProxySwitch] Subscription maintenance unavailable', error);
+}
+
 let iconDataReady = false;
 try {
   importScripts('icon-data.js');
@@ -130,6 +137,7 @@ let cachedUserWhitelist = new Set();
 let cachedGfwDomains = new Set();
 let cachedTempRules = new Set();
 let cachedDiagnosticTrial = null;
+let cachedProxyFallbackDirect = true;
 let cachedRoutingRules = null;
 let isSyncing = false;
 
@@ -177,6 +185,7 @@ const PAC_RELATED_KEYS = [
   'tempRules',
   'serverList',
   'activeServerId',
+  'proxyFallbackDirect',
   'pacScriptData',
   'pacHash',
   'diagnosticTrial',
@@ -231,7 +240,8 @@ function buildPacScriptString(activeServer) {
     gfwDomains: cachedGfwDomains,
     tempRules: cachedTempRules,
   });
-  return ProxySwitchRouting.buildPac(activeServer, cachedRoutingRules, cachedDiagnosticTrial);
+  return ProxySwitchRouting.buildPac(activeServer, cachedRoutingRules, cachedDiagnosticTrial,
+    { proxyFallbackDirect: cachedProxyFallbackDirect });
 }
 
 function persistPacScriptIfNeeded(items, pacScriptStr, callback, stillActive = () => true, onWritePending = () => {}) {
@@ -276,8 +286,8 @@ chrome.runtime.onInstalled.addListener(async (d) => {
       if (d.reason === 'install') {
         const items = await chrome.storage.local.get(['serverList']);
         if (!Array.isArray(items.serverList) || items.serverList.length === 0) {
-          const def = { id: generateUUID(), name: 'Default', scheme: 'SOCKS5', host: '127.0.0.1', port: 10808 };
-          await chrome.storage.local.set({ serverList: [def], activeServerId: def.id });
+          const def = { id: generateUUID(), name: 'Default', scheme: 'SOCKS5', host: '127.0.0.1', port: 1080 };
+          await chrome.storage.local.set({ serverList: [def], activeServerId: def.id, serverSetupPending: true });
         }
         chrome.runtime.openOptionsPage();
       }
@@ -305,7 +315,8 @@ const AUTO_UPDATE_KEYS = [
   'gfwDomains', 
   'tempRules', 
   'serverList', 
-  'activeServerId'
+  'activeServerId',
+  'proxyFallbackDirect'
 ];
 
 chrome.storage.onChanged.addListener((changes, namespace) => {
@@ -348,18 +359,30 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
     // Removing storage alone would leave an already-installed PAC active. Release only
     // this extension's browser setting first, behind any outstanding proxy write lease.
     const stopDiagnostics = diagnosticsController ? diagnosticsController.beginReset() : Promise.resolve();
-    stopDiagnostics.then(() => new Promise((resolve, reject) => enqueueProxyOperation({ kind: 'release', done: error => error ? reject(error) : resolve() })))
+    const stopSubscriptions = subscriptionUpdater ? subscriptionUpdater.stopForReset() : Promise.resolve();
+    Promise.all([stopDiagnostics, stopSubscriptions]).then(() => new Promise((resolve, reject) => enqueueProxyOperation({ kind: 'release', done: error => error ? reject(error) : resolve() })))
       .then(() => runConfigurationMutation(() => new Promise((resolve, reject) => {
         try {
           chrome.storage.local.clear(() => chrome.runtime.lastError ? reject(new Error('storage_failed')) : resolve());
         } catch (_) { reject(new Error('storage_failed')); }
-      }))).then(() => sendResponse({ success: true, mode: currentProxyMode, levelOfControl: currentProxyControl })).catch(error => {
+      }))).then(async () => {
+        if (subscriptionUpdater) await subscriptionUpdater.finishReset(true);
+        sendResponse({ success: true, mode: currentProxyMode, levelOfControl: currentProxyControl });
+      }).catch(error => {
       configurationResetting = false;
       if (diagnosticsController) diagnosticsController.endReset(false);
+      if (subscriptionUpdater) subscriptionUpdater.finishReset(false).catch(() => {});
       const raw = error && (error.message || String(error));
       sendResponse({ success: false, error: raw === 'proxy_operation_timeout' ? 'proxy_timeout' :
         raw === 'storage_failed' ? 'storage_failed' : 'proxy_failed' });
     });
+    return true;
+  } else if (m.type === 'GFW_AUTO_RESCHEDULE' || m.type === 'GFW_AUTO_CHECK') {
+    if (configurationResetting || !subscriptionUpdater) {
+      sendResponse({ success: false, error: configurationResetting ? 'config_resetting' : 'updater_unavailable' }); return;
+    }
+    const task = m.type === 'GFW_AUTO_CHECK' ? subscriptionUpdater.check({ force: true }) : subscriptionUpdater.reschedule();
+    task.then(result => sendResponse({ success: true, ...result })).catch(error => sendResponse({ success: false, error: error && error.code || 'storage_failed' }));
     return true;
   } else if (m.type === 'SET_PROXY_MODE') {
     if (configurationResetting) {
@@ -379,9 +402,10 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
     return true;
   } else if (m.type === 'REFRESH_PROXY') {
     const t0 = Date.now();
-    refreshCacheAndIcon((error) => {
+    refreshCacheAndIcon((error, _pac, status) => {
       PSL.perf('background', 'REFRESH_PROXY total', t0, null, 300);
-      sendResponse(error ? { success: false, error: error.message || String(error) } : { success: true });
+      sendResponse(error ? { success: false, error: error.message || String(error) } :
+        { success: true, ...status, proxyFallbackDirect: cachedProxyFallbackDirect });
     }, m.applyIfPac === true);
     return true;
   } else if (m.type === 'ENSURE_PAC') {
@@ -552,6 +576,7 @@ function runNextProxyOperation() {
       cachedGfwDomains = normalizeSet(items.gfwDomains);
       cachedTempRules = normalizeSet(items.tempRules);
       cachedDiagnosticTrial = ProxySwitchRouting.safeTrial(items.diagnosticTrial);
+      cachedProxyFallbackDirect = items.proxyFallbackDirect !== false;
       mark('initial_cache_built', { userRules: cachedUserRules.size, whitelist: cachedUserWhitelist.size, gfw: cachedGfwDomains.size, tempRules: cachedTempRules.size });
       if (!lastPacHash && typeof items.pacHash === 'string') lastPacHash = items.pacHash;
       const activeServer = resolveActiveServer(items);
@@ -583,7 +608,7 @@ function runNextProxyOperation() {
             const target = operation.mode;
             if (target === 'pac_script') {
               if (!pacScriptStr) throw new Error('no_server');
-              value = { mode: target, pacScript: { data: pacScriptStr } };
+              value = { mode: target, pacScript: { data: pacScriptStr, mandatory: !cachedProxyFallbackDirect } };
             } else if (target === 'fixed_servers') {
               if (!activeServer) throw new Error('no_server');
               value = { mode: target, rules: { singleProxy: { scheme: activeServer.scheme.toLowerCase(), host: activeServer.host, port: activeServer.port } } };
@@ -591,7 +616,10 @@ function runNextProxyOperation() {
           } else if (currentProxyControl === 'controlled_by_this_extension') {
             if (mode === 'pac_script' && (operation.kind === 'maintenance' || operation.applyIfPac)) {
               if (!pacScriptStr) throw new Error('no_server');
-              if (!details.value.pacScript || details.value.pacScript.data !== pacScriptStr) value = { mode, pacScript: { data: pacScriptStr } };
+              if (!details.value.pacScript || details.value.pacScript.data !== pacScriptStr ||
+                  (details.value.pacScript.mandatory === true) !== !cachedProxyFallbackDirect) {
+                value = { mode, pacScript: { data: pacScriptStr, mandatory: !cachedProxyFallbackDirect } };
+              }
             } else if (mode === 'fixed_servers' && operation.kind === 'maintenance') {
               if (!activeServer) throw new Error('no_server');
               value = { mode, rules: { singleProxy: { scheme: activeServer.scheme.toLowerCase(), host: activeServer.host, port: activeServer.port } } };
@@ -694,6 +722,18 @@ function performCloudUndo() { return getCloudSyncService().undo(); }
 
 // Construct synchronously so alarms can wake a worker with an unfinished upload.
 if (typeof ProxySwitchCloudSync !== 'undefined') getCloudSyncService();
+
+// Alarms are registered on every worker wake; scheduling itself never starts a
+// download until consent and an explicitly saved source have been confirmed.
+let subscriptionUpdater = null;
+if (typeof ProxySwitchSubscriptionUpdater !== 'undefined') {
+  subscriptionUpdater = ProxySwitchSubscriptionUpdater.create({
+    chrome, configuration: ProxySwitchConfiguration, subscriptions: ProxySwitchSubscriptions,
+    fetch: (...args) => fetch(...args), mutateConfiguration: fn => runConfigurationMutation(fn),
+    refresh: () => new Promise((resolve, reject) => refreshCacheAndIcon(error => error ? reject(error) : resolve(), true, true)),
+    report: error => PSL.checkpoint('background', 'subscription_update', { code: error && error.code || 'update_failed' }),
+  });
+}
 // ===== 图标管理模块 =====
 function getStaticIconImageData(key, size) {
   const iconData = self.ProxySwitchIconData;

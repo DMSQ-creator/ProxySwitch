@@ -47,6 +47,7 @@ class Element {
   closest(selector) { return this.matches(selector) ? this : this.parentNode?.closest(selector) || null; }
   addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); }
   focus() { this.ownerDocument.activeElement = this; }
+  setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   emit(name) { const event = { target: this }; for (let node = this; node; node = node.parentNode) for (const listener of node.listeners[name] || []) listener(event); }
   click() { if (!this.disabled) this.emit('click'); }
 }
@@ -115,7 +116,7 @@ async function harness(options = {}) {
         if (message.type === 'PS_DIAG_GET') response = { success: true, state: clone(state) };
         else if (options.failMutation) response = { success: false, error: options.failMutation, state: clone(state) };
         else {
-          if (message.type === 'PS_DIAG_START') { state.session = { ...defaultState().session, id: 'session-new', tabId: message.tabId, captureUntil: now + 60000, ...(state.autoCapture?.enabled ? { auto: true, captureUntil: 0, updatedAt: now } : {}) }; state.rows = []; state.permission = true; }
+          if (message.type === 'PS_DIAG_START') { state.session = { ...defaultState().session, id: 'session-new', tabId: message.tabId, captureUntil: now + 60000, ...(state.autoCapture?.enabled ? { auto: true, captureUntil: 0, updatedAt: now } : {}) }; state.rows = []; state.permission = true; if (message.undoId === state.ruleUndo?.id) state.ruleUndo.viewSessionId = state.session.id; }
           if (message.type === 'PS_DIAG_AUTO_ENABLE') { state.autoCapture = { enabled: true, permission: true, storage: state.autoCapture?.storage || 'session' }; state.permission = true; }
           if (message.type === 'PS_DIAG_AUTO_DISABLE') { state.autoCapture.enabled = false; state.session = null; state.rows = []; }
           if (message.type === 'PS_DIAG_APPLY') { state.trial = { id: 'trial-a', sessionId: message.sessionId, tabId: state.session.tabId, hosts: message.hosts, direction: message.direction, expiresAt: now + 600000 }; state.rows = []; state.session.captureUntil = now + 60000; }
@@ -168,13 +169,14 @@ async function harness(options = {}) {
     async open() { entry.click(); await flush(); },
     find,
     async click(action) { const node = find(action); assert.ok(node, `missing action ${action}`); node.click(); await flush(); },
-    async select(host) { const node = root.querySelectorAll('input').find(input => input.dataset.host === host); assert.ok(node, `missing ${host}`); assert.equal(node.disabled, false); node.checked = !node.checked; node.emit('change'); await flush(); },
+    async select(host) { const node = root.querySelectorAll('input').filter(node => node.type === 'checkbox').find(input => input.dataset.host === host); assert.ok(node, `missing ${host}`); assert.equal(node.disabled, false); node.checked = !node.checked; node.emit('change'); await flush(); },
     async changeDirection(value) { const node = root.querySelector('select'); node.value = value; node.emit('change'); await flush(); },
     async filter(value) { root.querySelectorAll('button').find(node => node.dataset.filter === value).click(); await flush(); },
     async tick(duration) { const target = now + duration; while (true) { const candidate = [...timers].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0]; if (!candidate) break; timers.delete(candidate[0]); now = candidate[1].at; candidate[1].fn(); await flush(); } now = target; await flush(); },
     async setState(next) { state = clone(next); const retry = find('retry'); if (retry) retry.click(); else { document.hidden = false; document.listeners.visibilitychange(); await this.tick(1000); } await flush(); },
     async late(type, reply, index = -1) { assert.ok(pending.has(type)); pending.get(type).at(index)(reply); await flush(); },
     async language(value) { data.appLanguage = value; listeners.forEach(fn => fn({ appLanguage: { newValue: value } }, 'local')); await flush(); },
+    async storageChange(changes, area = 'local', nextState) { if (nextState !== undefined) state = clone(nextState); listeners.forEach(fn => fn(changes, area)); await flush(); },
     async navigateTab(url) { tab.url = url; tabListeners.forEach(fn => fn(tab.id, { url }, clone(tab))); await flush(); },
     setPermission(value) { permission = value; },
     pagehide() { windowListeners.pagehide?.(); },
@@ -205,16 +207,16 @@ test('explicit capture requests permission, denial never starts capture, retry c
 
 test('rule routes and request facts stay separate; no preselection and conflicts are disabled', async () => {
   const app = await harness(); await app.open();
-  assert.equal(app.root.querySelectorAll('input').filter(input => input.checked).length, 0);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(input => input.checked).length, 0);
   assert.equal(app.find('review').disabled, true);
-  const inputs = app.root.querySelectorAll('input');
+  const inputs = app.root.querySelectorAll('input').filter(node => node.type === 'checkbox');
   assert.equal(inputs.find(node => node.dataset.host === 'login.example.net').disabled, true);
   assert.match(app.root.textContent, /6 次已完成/);
   assert.match(app.root.textContent, /分流不同不代表故障/);
   await app.filter('failed');
-  assert.equal(app.root.querySelectorAll('input').length, 1);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 1);
   assert.match(app.root.textContent, /api.example.net/);
-  await app.filter('all'); assert.equal(app.root.querySelectorAll('input').length, 4);
+  await app.filter('all'); assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 4);
 });
 
 test('HTTP 4xx/5xx responses and network errors have separate filters and counts', async () => {
@@ -229,11 +231,11 @@ test('HTTP 4xx/5xx responses and network errors have separate filters and counts
   assert.match(app.root.textContent, /HTTP 异常/);
   assert.match(app.root.textContent, /HTTP 2xx.*不代表真人验证通过/);
   await app.filter('failed');
-  assert.equal(app.root.querySelectorAll('input').length, 1);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 1);
   assert.match(app.root.textContent, /api.example.net/);
   assert.doesNotMatch(app.root.textContent, /blocked\.example\.net|recovered\.example\.net|old\.example\.net/);
   await app.filter('http');
-  assert.equal(app.root.querySelectorAll('input').length, 3);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 3);
   assert.match(app.root.textContent, /blocked.example.net/);
   assert.match(app.root.textContent, /recovered.example.net/);
   assert.match(app.root.textContent, /old.example.net/);
@@ -247,7 +249,7 @@ test('HTTP filter restores and labels/caveats follow English and Chinese setting
   const state = defaultState(); state.rows[1].httpErrors = 1; state.rows[1].lastStatus = 403;
   const storage = { diagnosticUiState: { sessionId: 'session-a', filter: 'http', selected: [], direction: 'proxy', expiresAt: START + 10000 } };
   const app = await harness({ state, storage }); await app.open();
-  assert.equal(app.root.querySelectorAll('input').length, 1);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 1);
   assert.match(app.root.textContent, /HTTP 异常/);
   await app.language('en');
   assert.match(app.root.textContent, /Network errors/);
@@ -269,7 +271,7 @@ test('optional batch trial uses exact host preview and only explicit save writes
   assert.equal(app.stats.messages.filter(item => item.type === 'PS_DIAG_SAVE').length, 0);
   await app.click('save');
   assert.equal(app.find('confirm-save'), undefined);
-  assert.equal(app.root.querySelectorAll('input').some(input => input.dataset.verified), false);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').some(input => input.dataset.verified), false);
   assert.equal(app.stats.messages.find(item => item.type === 'PS_DIAG_SAVE').trialId, 'trial-a');
 });
 
@@ -292,7 +294,7 @@ test('other tab capture is never displayed as this page and replacement is expli
 test('non-auto modes never offer an enabled trial or send a proxy mode change', async () => {
   const state = defaultState(); state.mode = 'system'; const app = await harness({ state }); await app.open();
   assert.match(app.root.textContent, /自动模式/);
-  assert.ok(app.root.querySelectorAll('input').every(input => input.disabled));
+  assert.ok(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').every(input => input.disabled));
   assert.equal(app.find('review').disabled, true);
   assert.ok(app.stats.messages.every(item => item.type === 'PS_DIAG_GET'));
 });
@@ -312,7 +314,7 @@ test('chosen domains and filter persist, custom language changes all diagnostic 
   const app = await harness(); await app.open(); await app.filter('all'); await app.select('challenges.cloudflare.com'); await app.tick(80);
   assert.deepEqual(app.data.diagnosticUiState.selected, ['challenges.cloudflare.com']);
   const reopened = await harness({ storage: { diagnosticUiState: app.data.diagnosticUiState } }); await reopened.open();
-  assert.equal(reopened.root.querySelectorAll('input').find(input => input.dataset.host === 'challenges.cloudflare.com').checked, true);
+  assert.equal(reopened.root.querySelectorAll('input').filter(node => node.type === 'checkbox').find(input => input.dataset.host === 'challenges.cloudflare.com').checked, true);
   await reopened.language('en'); assert.match(reopened.entry.textContent, /Page requests/);
   assert.match(reopened.root.textContent, /Temporary trial/); assert.doesNotMatch(reopened.root.textContent, /diag[A-Z]/);
 });
@@ -337,7 +339,7 @@ test('network supplied text is rendered as text, not HTML', async () => {
 
 test('full page binds URL tabId and shows full domain list; incognito cannot capture', async () => {
   const app = await harness({ fullPage: true });
-  assert.deepEqual(app.stats.tabs[0], ['get', 8]); assert.equal(app.root.querySelectorAll('input').length, 4);
+  assert.deepEqual(app.stats.tabs[0], ['get', 8]); assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 4);
   const incognito = await harness({ tab: { incognito: true }, state: { ...defaultState(), session: null, rows: [] } }); await incognito.open();
   assert.equal(incognito.find('capture'), undefined);
 });
@@ -349,7 +351,7 @@ test('hung source-tab lookup is bounded and offers retry', async () => {
 
 test('direct trials disable opposite manual proxy rules without changing them', async () => {
   const app = await harness(); await app.open(); await app.filter('all'); await app.changeDirection('direct');
-  const main = app.root.querySelectorAll('input').find(input => input.dataset.host === 'reader.example.com');
+  const main = app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').find(input => input.dataset.host === 'reader.example.com');
   assert.equal(main.disabled, true);
   assert.equal(app.find('review').disabled, true);
   assert.equal(app.stats.messages.filter(message => message.type !== 'PS_DIAG_GET').length, 0);
@@ -368,12 +370,12 @@ test('pending cleanup never presents an expired trial as active or permits new w
   assert.match(app.root.textContent, /恢复原有分流/);
   assert.doesNotMatch(app.root.textContent, /个域名正在试用/);
   assert.equal(app.find('capture').disabled, true); assert.equal(app.find('clear').disabled, true);
-  assert.ok(app.root.querySelectorAll('input').every(input => input.disabled));
+  assert.ok(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').every(input => input.disabled));
 });
 
 test('stale stored selections from another capture never reappear', async () => {
   const app = await harness({ storage: { diagnosticUiState: { sessionId: 'old-session', selected: ['challenges.cloudflare.com'], filter: 'all', expiresAt: START + 10000 } } });
-  await app.open(); assert.ok(app.root.querySelectorAll('input').every(input => !input.checked));
+  await app.open(); assert.ok(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').every(input => !input.checked));
 });
 
 test('unchanged polling and bookkeeping timestamps preserve the exact live control nodes', async () => {
@@ -495,13 +497,13 @@ test('WebSocket trials remain reversible and parent manual-rule conflicts cannot
   assert.equal(reversible.stats.messages.find(message => message.type === 'PS_DIAG_UNDO').trialId, 'trial-a');
   assert.equal(reversible.stats.messages.some(message => message.type === 'PS_DIAG_SAVE'), false);
   const conflict = await harness({ state: websocketState({ source: 'whitelist', rule: 'metaaivm.com', conflictProxy: true }) }); await conflict.open();
-  const input = conflict.root.querySelector('input');
+  const input = conflict.root.querySelectorAll('input').find(node => node.type === 'checkbox');
   assert.equal(input.disabled, true);
   assert.match(conflict.root.textContent, /相反的手动规则/);
   assert.equal(conflict.find('review').disabled, true);
   assert.ok(conflict.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
   const opposite = await harness({ state: websocketState({ route: 'proxy', source: 'user', rule: 'metaaivm.com', conflictDirect: true }) }); await opposite.open(); await opposite.filter('all'); await opposite.changeDirection('direct');
-  assert.equal(opposite.root.querySelector('input').disabled, true);
+  assert.equal(opposite.root.querySelectorAll('input').find(node => node.type === 'checkbox').disabled, true);
   assert.equal(opposite.find('review').disabled, true);
 });
 
@@ -563,7 +565,7 @@ test('direct addition of a WebSocket domain never infers readiness or saves with
 test('manual-rule conflicts, active trials, and non-auto modes block both permanent additions and trials', async () => {
   const conflict = await harness({ state: websocketState({ source: 'whitelist', rule: 'metaaivm.com', conflictProxy: true }) }); await conflict.open();
   assert.equal(conflict.find('add-rules').disabled, true);
-  assert.equal(conflict.root.querySelector('input').disabled, true);
+  assert.equal(conflict.root.querySelectorAll('input').find(node => node.type === 'checkbox').disabled, true);
   for (const mode of ['system', 'direct', 'fixed_servers']) {
     const app = await harness({ state: { ...defaultState(), mode } }); await app.open();
     assert.equal(app.find('add-rules').disabled, true); assert.equal(app.find('review').disabled, true);
@@ -573,7 +575,7 @@ test('manual-rule conflicts, active trials, and non-auto modes block both perman
   const trialState = defaultState(); trialState.trial = { id: 't', sessionId: 'session-a', tabId: 8, hosts: ['api.example.net'], direction: 'proxy', expiresAt: START + 600000 };
   const trial = await harness({ state: trialState }); await trial.open();
   assert.equal(trial.find('add-rules'), undefined); assert.equal(trial.find('review'), undefined);
-  assert.ok(trial.root.querySelectorAll('input').every(input => input.disabled));
+  assert.ok(trial.root.querySelectorAll('input').filter(node => node.type === 'checkbox').every(input => input.disabled));
 });
 
 test('rule addition undo is one action, remains available in non-auto mode, and keeps trial undo separate', async () => {
@@ -622,7 +624,7 @@ test('saved rules awaiting application show recovery, never false success, and s
   assert.doesNotMatch(app.root.querySelector('.ps-diag-message').textContent, /已添加规则/);
   assert.equal(app.find('add-rules').disabled, true); assert.equal(app.find('review').disabled, true);
   assert.equal(app.find('capture').disabled, true); assert.equal(app.find('clear').disabled, true);
-  assert.ok(app.root.querySelectorAll('input').every(input => input.disabled));
+  assert.ok(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').every(input => input.disabled));
   assert.equal(app.find('retry-rules').disabled, false); assert.equal(app.find('undo-rules').disabled, false);
   await app.click('retry-rules');
   assert.deepEqual(app.stats.messages.find(message => message.type === 'PS_DIAG_RETRY_RULES'), { type: 'PS_DIAG_RETRY_RULES', undoId: 'undo-a' });
@@ -812,7 +814,7 @@ test('enabled automatic recording reopens without permission prompts, re-enablin
   for (const fullPage of [false, true]) {
     const app = await harness({ state, fullPage, language: 'en' }); if (!fullPage) await app.open();
     assert.match(app.root.textContent, /Recording automatically · 4 domains/);
-    assert.match(app.entry.textContent, /1 domains with errors/);
+    assert.match(app.entry.textContent, /1 had errors/);
     assert.equal(app.stats.permissions.length, 0);
     assert.ok(app.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
     assert.equal(app.find('stop'), undefined); assert.equal(app.find('capture'), undefined);
@@ -846,18 +848,18 @@ test('automatic All view prioritizes confirmed failures and keeps unknown and ab
     { host: 'http.example.net', route: 'direct', types: ['xmlhttprequest'], count: 1, pending: 0, completed: 1, failed: 0, httpErrors: 1, lastStatus: 403 },
   );
   const app = await harness({ state, language: 'en' }); await app.open();
-  assert.equal(app.root.querySelectorAll('input').length, 7);
-  assert.equal(app.root.querySelectorAll('input')[0].dataset.host, 'api.example.net');
-  assert.equal(app.root.querySelectorAll('input')[1].dataset.host, 'http.example.net');
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 7);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox')[0].dataset.host, 'api.example.net');
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox')[1].dataset.host, 'http.example.net');
   assert.equal(app.root.querySelectorAll('button').find(node => node.dataset.filter === 'all').getAttribute('aria-pressed'), 'true');
   const unknown = app.root.querySelectorAll('.ps-diag-domain').find(node => /unknown\.example/.test(node.textContent));
   assert.match(unknown.textContent, /WebSocket.*1 unconfirmed/);
   assert.equal(unknown.querySelector('.ps-diag-problem'), null);
   await app.filter('failed');
-  assert.equal(app.root.querySelectorAll('input').length, 1); assert.match(app.root.textContent, /api.example.net/);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 1); assert.match(app.root.textContent, /api.example.net/);
   assert.doesNotMatch(app.root.textContent, /unknown\.example|aborted\.example|http\.example/);
-  await app.filter('http'); assert.equal(app.root.querySelectorAll('input').length, 1); assert.match(app.root.textContent, /http.example.net/);
-  await app.filter('different'); assert.equal(app.root.querySelectorAll('input').length, 6);
+  await app.filter('http'); assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 1); assert.match(app.root.textContent, /http.example.net/);
+  await app.filter('different'); assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 6);
   assert.ok(app.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
 });
 
@@ -918,7 +920,7 @@ test('foreground navigation immediately hides the old epoch and a fresh GET disp
 test('same-host navigation also invalidates old rows, while live per-row stale markers allow newer observations', async () => {
   const app = await harness({ state: automaticState(), language: 'en' }); await app.open();
   await app.navigateTab('https://reader.example.com/another-document');
-  assert.equal(app.root.querySelectorAll('input').length, 0);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 0);
   const next = automaticState(); next.session.id = 'same-host-epoch'; next.session.rulesChanged = true;
   next.rows[2].stale = true;
   await app.setState(next);
@@ -926,7 +928,7 @@ test('same-host navigation also invalidates old rows, while live per-row stale m
   assert.doesNotMatch(app.root.textContent, /These requests were recorded before the change/);
   const stale = app.root.querySelectorAll('.ps-diag-domain').find(node => /api\.example/.test(node.textContent));
   assert.equal(stale.querySelector('.ps-diag-problem'), null);
-  assert.notEqual(app.root.querySelectorAll('input')[0].dataset.host, 'api.example.net');
+  assert.notEqual(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox')[0].dataset.host, 'api.example.net');
   assert.ok(app.find('auto-disable')); assert.equal(app.find('capture'), undefined);
 });
 
@@ -980,7 +982,7 @@ test('explicit manual sessions remain usable while automatic recording is off wi
   const state = defaultState(); state.autoCapture = { enabled: false, permission: true, storage: 'session' };
   const app = await harness({ state, language: 'en' }); await app.open();
   assert.ok(app.find('auto-enable')); assert.ok(app.find('capture'));
-  assert.equal(app.root.querySelectorAll('input').length, 3);
+  assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 3);
   assert.equal(app.root.querySelectorAll('button').find(node => node.dataset.filter === 'different').getAttribute('aria-pressed'), 'true');
   await app.select('challenges.cloudflare.com');
   assert.equal(app.find('add-rules').disabled, false);
@@ -1032,7 +1034,7 @@ test('automatic selected domains stay in session storage, including the final pa
   assert.equal(app.stats.writes.length, 0);
   assert.deepEqual(app.sessionData.diagnosticAutoUiState.selected, ['challenges.cloudflare.com', 'api.example.net']);
   const reopened = await harness({ state: automaticState(), storage: app.data, sessionStorage: app.sessionData, language: 'en' }); await reopened.open();
-  assert.deepEqual(reopened.root.querySelectorAll('input').filter(node => node.checked).map(node => node.dataset.host), ['api.example.net', 'challenges.cloudflare.com']);
+  assert.deepEqual(reopened.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(node => node.checked).map(node => node.dataset.host), ['api.example.net', 'challenges.cloudflare.com']);
   assert.equal(reopened.stats.writes.length, 0);
 });
 
@@ -1040,14 +1042,14 @@ test('automatic UI ignores local observed-domain metadata and validates the curr
   const local = { sessionId: 'session-a', filter: 'http', direction: 'proxy', selected: ['challenges.cloudflare.com'], pendingMutation: { type: 'PS_DIAG_ADD_RULES', sessionId: 'session-a', actionId: 'old-local-action' }, expiresAt: START + 10000 };
   const valid = { sessionId: 'session-a', filter: 'all', direction: 'proxy', selected: ['api.example.net'], expiresAt: START + 10000 };
   const app = await harness({ state: automaticState(), storage: { diagnosticUiState: local }, sessionStorage: { diagnosticAutoUiState: valid } }); await app.open();
-  assert.deepEqual(app.root.querySelectorAll('input').filter(node => node.checked).map(node => node.dataset.host), ['api.example.net']);
+  assert.deepEqual(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(node => node.checked).map(node => node.dataset.host), ['api.example.net']);
   assert.equal(app.find('add-rules').disabled, false);
   assert.ok(app.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
   assert.equal(app.stats.writes.length, 0);
   for (const snapshot of [{ ...valid, sessionId: 'older-epoch' }, { ...valid, expiresAt: START - 1 }]) {
     const stale = await harness({ state: automaticState(), storage: { diagnosticUiState: local }, sessionStorage: { diagnosticAutoUiState: snapshot } }); await stale.open();
-    assert.equal(stale.root.querySelectorAll('input').filter(node => node.checked).length, 0);
-    assert.equal(stale.root.querySelectorAll('input').length, 4);
+    assert.equal(stale.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(node => node.checked).length, 0);
+    assert.equal(stale.root.querySelectorAll('input').filter(node => node.type === 'checkbox').length, 4);
     assert.doesNotMatch(stale.root.textContent, /后台仍未确认操作结果/);
   }
 });
@@ -1073,12 +1075,243 @@ test('missing or failed session storage keeps automatic selections in memory and
   for (const storageOptions of [{ sessionUnavailable: true }, { sessionFailed: true }]) {
     const state = automaticState({ autoCapture: { enabled: true, permission: true, storage: 'memory' } });
     const app = await harness({ state, ...storageOptions }); await app.open(); await app.select('challenges.cloudflare.com'); await app.tick(80);
-    assert.equal(app.root.querySelectorAll('input').filter(node => node.checked).length, 1);
+    assert.equal(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(node => node.checked).length, 1);
     await app.select('api.example.net'); app.pagehide();
     assert.equal(app.stats.writes.length, 0); assert.equal(app.stats.sessionWrites.length, 0);
     assert.equal(app.data.diagnosticUiState, undefined); assert.equal(app.sessionData.diagnosticAutoUiState, undefined);
     const reopened = await harness({ state, storage: app.data, ...storageOptions }); await reopened.open();
-    assert.equal(reopened.root.querySelectorAll('input').filter(node => node.checked).length, 0);
+    assert.equal(reopened.root.querySelectorAll('input').filter(node => node.type === 'checkbox').filter(node => node.checked).length, 0);
     assert.equal(reopened.stats.writes.length, 0);
   }
+});
+
+test('home anomaly badge counts only current network or HTTP failures and is silent when there are none', async () => {
+  const state = automaticState();
+  state.rows.push(
+    { host: 'old.example.net', route: 'direct', failed: 4, httpErrors: 1, stale: true },
+    { host: 'cancelled.example.net', route: 'direct', failed: 1, error: 'net::ERR_ABORTED' },
+    { host: 'waiting.example.net', route: 'direct', pending: 2, unconfirmed: 1 },
+    { host: 'http.example.net', route: 'direct', httpErrors: 1, lastStatus: 503 },
+  );
+  const app = await harness({ state });
+  const badge = app.document.getElementById('diagnosticsEntryHint');
+  assert.equal(badge.hidden, false); assert.equal(badge.textContent, '2 个域名曾异常');
+  assert.match(app.entry.getAttribute('aria-label'), /2/);
+  badge.click(); await flush();
+  assert.equal(app.root.querySelectorAll('button').find(node => node.dataset.filter === 'all').getAttribute('aria-pressed'), 'true');
+  state.rows.forEach(row => { row.stale = true; });
+  await app.setState(state);
+  assert.equal(badge.hidden, true); assert.equal(badge.textContent, '');
+  assert.equal(app.entry.getAttribute('aria-label'), '页面请求');
+});
+
+test('changed-rule observations stay visibly old and never inflate current route or failure filters', async () => {
+  const state = automaticState(); state.session.rulesChanged = true;
+  state.rows.forEach(row => { row.stale = true; });
+  state.rows.push({ host: 'fresh.example.net', route: 'direct', failed: 1, error: 'net::ERR_TIMED_OUT', types: ['websocket'] });
+  const app = await harness({ state, language: 'en' }); await app.open();
+  const count = name => app.root.querySelectorAll('button').find(node => node.dataset.filter === name).querySelector('.ps-diag-count').textContent;
+  assert.equal(count('all'), '5'); assert.equal(count('failed'), '1'); assert.equal(count('different'), '1');
+  assert.match(app.root.textContent, /excluded from current error counts/);
+  assert.equal(app.root.querySelectorAll('.ps-diag-domain-stale').length, 4);
+  await app.filter('failed');
+  assert.deepEqual(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').map(node => node.dataset.host), ['fresh.example.net']);
+  state.rows.pop(); await app.setState(state);
+  assert.equal(count('failed'), '0'); assert.equal(count('different'), '0');
+  assert.equal(app.root.querySelectorAll('.ps-diag-domain').length, 0);
+  assert.match(app.root.textContent, /waiting for new requests/);
+});
+
+test('successful direct addition explicitly carries its undo identity across verification and keeps return and undo distinct', async () => {
+  const app = await harness({ state: automaticState(), language: 'en' }); await app.open();
+  await app.select('api.example.net'); await app.click('add-rules');
+  assert.equal(app.stats.messages.some(message => message.type === 'PS_DIAG_START'), false);
+  assert.equal(app.find('refresh-verify').disabled, false);
+  assert.match(app.find('refresh-verify').getAttribute('title'), /new recording round.*Undo remains.*original 10-minute/);
+  assert.equal(app.find('refresh-verify').getAttribute('aria-description'), app.find('refresh-verify').getAttribute('title'));
+  assert.ok(app.find('undo-rules')); assert.ok(app.find('verify'));
+  assert.match(app.root.textContent, /waiting for new requests/);
+  await app.click('refresh-verify');
+  assert.deepEqual(app.stats.messages.find(message => message.type === 'PS_DIAG_START'), { type: 'PS_DIAG_START', tabId: 8, sessionId: 'session-a', undoId: 'undo-a' });
+  assert.ok(app.find('undo-rules'));
+  assert.equal(app.state().ruleUndo.sessionId, 'session-a');
+  assert.equal(app.state().ruleUndo.viewSessionId, 'session-new');
+  assert.match(app.root.textContent, /Check the new requests and whether the page works/);
+  assert.equal(app.stats.tabs.some(item => item[0] === 'update'), false);
+  assert.equal(app.stats.confirms.length, 0);
+});
+
+test('refresh verification is unavailable while proxy application is pending or a trial owns the rules', async () => {
+  const pending = automaticState({ ruleUndo: ruleReceipt({ pendingApply: true }) });
+  const app = await harness({ state: pending }); await app.open();
+  assert.equal(app.find('refresh-verify'), undefined);
+  const trial = automaticState({ ruleUndo: ruleReceipt(), trial: { id: 'trial-a', sessionId: 'session-a', tabId: 8, hosts: ['api.example.net'], direction: 'proxy', expiresAt: START + 60000 } });
+  const blocked = await harness({ state: trial }); await blocked.open();
+  assert.equal(blocked.find('refresh-verify').disabled, true);
+  await blocked.click('refresh-verify');
+  assert.equal(blocked.stats.messages.some(message => message.type === 'PS_DIAG_START'), false);
+});
+
+test('refreshed undo receipt remains actionable only in its explicitly associated recording round', async () => {
+  const state = automaticState();
+  state.session.id = 'verification-round';
+  state.ruleUndo = ruleReceipt({ viewSessionId: 'verification-round', viewAvailable: true });
+  const app = await harness({ state }); await app.open();
+  assert.ok(app.find('undo-rules'));
+  await app.click('undo-rules');
+  assert.equal(app.stats.messages.find(message => message.type === 'PS_DIAG_UNDO_RULES').undoId, 'undo-a');
+  for (const patch of [{ viewSessionId: 'unrelated-round' }, { viewAvailable: false }]) {
+    const detached = await harness({ state: automaticState({ ruleUndo: ruleReceipt(patch) }) }); await detached.open();
+    assert.equal(detached.find('undo-rules'), undefined);
+  }
+});
+
+test('later successful observation is neutral and keeps cumulative anomaly badge and failure filters', async () => {
+  const state = automaticState();
+  state.rows = [{ host: 'mixed.example.net', route: 'direct', source: 'default', rule: '', count: 4, completed: 3, failed: 1, httpErrors: 1, pending: 0, lastStatus: 200, lastHttpErrorStatus: 503, types: ['image', 'websocket'], lastResult: 'success', lastResultAt: START, error: 'net::ERR_TIMED_OUT' }];
+  const app = await harness({ state, language: 'en' }); await app.open();
+  assert.equal(app.document.getElementById('diagnosticsEntryHint').textContent, '1 had errors');
+  assert.match(app.root.querySelector('.ps-diag-later-success').textContent, /Later successful response observed/);
+  assert.match(app.root.querySelector('.ps-diag-later-success').getAttribute('title'), /Other resources may still fail/);
+  assert.match(app.root.textContent, /1 network errors.*1 HTTP errors/);
+  await app.click('filter', node => node.dataset.filter === 'failed');
+  assert.equal(app.root.querySelectorAll('.ps-diag-domain').length, 1);
+  state.rows[0].lastResult = 'network_error';
+  await app.setState(state);
+  assert.equal(app.root.querySelector('.ps-diag-later-success'), null);
+  state.rows[0].lastResult = 'success'; state.rows[0].stale = true;
+  await app.setState(state);
+  assert.equal(app.document.getElementById('diagnosticsEntryHint').hidden, true);
+  assert.equal(app.root.querySelector('.ps-diag-later-success'), null);
+});
+
+test('domain search and WebSocket filtering preserve selected rows, caret and focus during live repaint', async () => {
+  const state = automaticState(); state.rows.push({ host: 'hatch.metaaivm.com', route: 'direct', types: ['websocket'], pending: 1 });
+  const app = await harness({ state, language: 'en' }); await app.open();
+  await app.select('challenges.cloudflare.com');
+  let search = app.root.querySelector('.ps-diag-search'); search.focus(); search.value = 'HATCH'; search.setSelectionRange(1, 3); search.emit('input'); await flush();
+  assert.equal(app.document.activeElement.dataset.focus, 'search');
+  assert.deepEqual([app.document.activeElement.selectionStart, app.document.activeElement.selectionEnd], [1, 3]);
+  assert.deepEqual(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').map(node => node.dataset.host), ['challenges.cloudflare.com', 'hatch.metaaivm.com']);
+  await app.click('websocket-filter');
+  state.rows.at(-1).completed = 1; state.rows.at(-1).pending = 0;
+  await app.setState(state);
+  assert.equal(app.find('websocket-filter').getAttribute('aria-pressed'), 'true');
+  assert.equal(app.document.activeElement.value, 'HATCH');
+  assert.deepEqual([app.document.activeElement.selectionStart, app.document.activeElement.selectionEnd], [1, 3]);
+  assert.equal(app.root.querySelectorAll('input').find(node => node.dataset.host === 'challenges.cloudflare.com').checked, true);
+  await app.tick(80);
+  assert.equal(app.sessionData.diagnosticAutoUiState.search, undefined);
+  assert.equal(app.stats.writes.length, 0);
+});
+
+test('live polling never destroys an active IME composition and applies the latest search at composition end', async () => {
+  const state = automaticState(); const app = await harness({ state }); await app.open();
+  const search = app.root.querySelector('.ps-diag-search'); search.focus(); search.emit('compositionstart'); search.value = 'api'; search.emit('input');
+  state.rows[2].failed = 2; await app.setState(state);
+  assert.equal(app.root.querySelector('.ps-diag-search'), search);
+  search.setSelectionRange(3, 3); search.emit('compositionend'); await flush();
+  assert.notEqual(app.root.querySelector('.ps-diag-search'), search);
+  assert.equal(app.document.activeElement.value, 'api');
+  assert.deepEqual(app.root.querySelectorAll('input').filter(node => node.type === 'checkbox').map(node => node.dataset.host), ['api.example.net']);
+  assert.match(app.root.textContent, /2 次网络错误/);
+});
+
+test('error details explain likely meaning while retaining raw codes and avoiding proxy recommendations as verdicts', async () => {
+  const cases = [
+    [{ failed: 1, error: 'net::ERR_NAME_NOT_RESOLVED' }, /Domain lookup failed/, /DNS/],
+    [{ failed: 1, error: 'net::ERR_CONNECTION_TIMED_OUT' }, /Connection timed out/, /does not mean a proxy is needed/],
+    [{ failed: 1, error: 'net::ERR_PROXY_CONNECTION_FAILED' }, /Proxy connection failed/, /address and port/],
+    [{ failed: 1, error: 'net::ERR_CERT_AUTHORITY_INVALID' }, /Secure connection failed/, /Do not bypass/],
+    [{ failed: 1, error: 'net::ERR_BLOCKED_BY_CLIENT' }, /Request blocked/, /content blockers/],
+    [{ failed: 1, error: 'net::ERR_CONNECTION_RESET' }, /Connection interrupted/, /does not mean a proxy/],
+    [{ httpErrors: 1, lastStatus: 403 }, /Server denied access/, /does not by itself prove/],
+    [{ httpErrors: 1, lastStatus: 429 }, /Too many requests/, /Wait before retrying/],
+    [{ httpErrors: 1, lastStatus: 503 }, /Server returned an error/, /Retry later/],
+    [{ httpErrors: 1, lastStatus: 200 }, /HTTP errors observed/, /may differ from earlier errors/],
+  ];
+  for (const [facts, title, advice] of cases) {
+    const app = await harness({ state: websocketState(facts), language: 'en' }); await app.open(); await app.click('expand');
+    const explanation = app.root.querySelector('.ps-diag-issue');
+    assert.match(explanation.textContent, title); assert.match(explanation.textContent, advice);
+    assert.match(app.root.querySelector('.ps-diag-detail').textContent, new RegExp(facts.error || `HTTP ${facts.lastStatus}`));
+  }
+});
+
+test('conflict guidance opens the exact reported opposite rule without editing it', async () => {
+  for (const [direction, source, type] of [['proxy', 'whitelist', 'userWhitelist'], ['direct', 'user', 'userRules']]) {
+    const state = websocketState({ route: direction === 'proxy' ? 'direct' : 'proxy', conflictProxy: direction === 'proxy', conflictDirect: direction === 'direct', conflictsProxy: direction === 'proxy' ? [{ rule: 'metaaivm.com', source, relation: 'ancestor' }] : [], conflictsDirect: direction === 'direct' ? [{ rule: 'metaaivm.com', source, relation: 'ancestor' }] : [] });
+    const app = await harness({ state }); await app.open(); await app.filter('all'); if (direction === 'direct') await app.changeDirection('direct');
+    assert.match(app.root.querySelector('.ps-diag-conflict').textContent, /metaaivm.com/);
+    await app.click('conflict-rule');
+    assert.equal(app.stats.tabs.find(item => item[0] === 'create')[1].url, `chrome-extension://test/html/options.html?ruleType=${type}&rule=metaaivm.com#rules`);
+    assert.ok(app.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
+  }
+});
+
+test('home badge follows coalesced recorder/config invalidations without opening the inspector or idle polling', async () => {
+  const state = automaticState({ rows: [] });
+  const app = await harness({ state });
+  const badge = app.document.getElementById('diagnosticsEntryHint');
+  const reads = () => app.stats.messages.filter(message => message.type === 'PS_DIAG_GET').length;
+  const initial = reads();
+  assert.equal(badge.hidden, true); assert.equal(app.root.hidden, true);
+  await app.tick(5000); assert.equal(reads(), initial, 'idle home does not poll the worker');
+  const failures = automaticState();
+  for (let index = 0; index < 12; index++) await app.storageChange({ diagnosticAutoRecords: { newValue: { revision: index } } }, 'session', failures);
+  await app.tick(299); assert.equal(reads(), initial);
+  await app.tick(1); assert.equal(reads(), initial + 1);
+  assert.equal(badge.textContent, '1 个域名曾异常'); assert.equal(badge.hidden, false); assert.equal(app.root.hidden, true);
+  failures.rows.forEach(row => { row.stale = true; });
+  await app.storageChange({ userRules: { newValue: ['api.example.net'] } }, 'local', failures);
+  await app.storageChange({ diagnosticAutoRecords: { newValue: { revision: 13 } } }, 'session');
+  await app.tick(300);
+  assert.equal(reads(), initial + 2); assert.equal(badge.hidden, true);
+  await app.tick(5000); assert.equal(reads(), initial + 2);
+  assert.ok(app.stats.messages.every(message => message.type === 'PS_DIAG_GET'));
+});
+
+test('home badge ignores UI-state and unrelated storage writes and rereads records after becoming visible', async () => {
+  const app = await harness({ state: automaticState({ rows: [] }) });
+  const initial = app.stats.messages.length;
+  for (const [area, key] of [['session', 'diagnosticAutoUiState'], ['local', 'diagnosticUiState'], ['local', 'theme'], ['sync', 'userRules']]) {
+    await app.storageChange({ [key]: { newValue: {} } }, area);
+  }
+  await app.tick(1000); assert.equal(app.stats.messages.length, initial);
+  app.document.hidden = true; app.document.listeners.visibilitychange();
+  await app.storageChange({ diagnosticAutoRecords: { newValue: {} } }, 'session', automaticState());
+  await app.tick(1000); assert.equal(app.stats.messages.length, initial, 'hidden home does not wake worker');
+  app.document.hidden = false; app.document.listeners.visibilitychange();
+  await app.tick(300);
+  assert.equal(app.stats.messages.length, initial + 1);
+  assert.equal(app.document.getElementById('diagnosticsEntryHint').textContent, '1 个域名曾异常');
+});
+
+test('home invalidation received during an outstanding GET is not lost or replayed indefinitely', async () => {
+  const app = await harness({ state: automaticState({ rows: [] }), hang: ['PS_DIAG_GET'] });
+  assert.equal(app.stats.messages.length, 1);
+  await app.storageChange({ diagnosticAutoRecords: { newValue: {} } }, 'session');
+  await app.tick(300); assert.equal(app.stats.messages.length, 1, 'only one worker request is in flight');
+  await app.late('PS_DIAG_GET', { success: true, state: automaticState({ rows: [] }) }, 0);
+  await app.tick(300); assert.equal(app.stats.messages.length, 2);
+  await app.late('PS_DIAG_GET', { success: true, state: automaticState() }, 1);
+  assert.equal(app.document.getElementById('diagnosticsEntryHint').textContent, '1 个域名曾异常');
+  await app.tick(4000); assert.equal(app.stats.messages.length, 2);
+});
+
+test('pagehide cancels pending home refresh and ignores later invalidations and worker replies', async () => {
+  const app = await harness({ state: automaticState({ rows: [] }) });
+  const initial = app.stats.messages.length;
+  await app.storageChange({ diagnosticAutoRecords: { newValue: {} } }, 'session', automaticState());
+  app.pagehide(); await app.tick(1000);
+  await app.storageChange({ userWhitelist: { newValue: ['example.net'] } });
+  await app.tick(1000); assert.equal(app.stats.messages.length, initial);
+  assert.equal(app.document.getElementById('diagnosticsEntryHint').hidden, true);
+  const outstanding = await harness({ hang: ['PS_DIAG_GET'] });
+  await outstanding.storageChange({ diagnosticAutoRecords: { newValue: {} } }, 'session');
+  outstanding.pagehide();
+  await outstanding.late('PS_DIAG_GET', { success: true, state: automaticState() });
+  await outstanding.tick(1000);
+  assert.equal(outstanding.stats.messages.length, 1);
+  assert.equal(outstanding.document.getElementById('diagnosticsEntryHint').hidden, true);
 });

@@ -26,7 +26,7 @@ h3 { margin-bottom: 16px; font-size: 16px; line-height: 1.4; font-weight: 600; }
 .form-group { margin-bottom: 18px; }
 .form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
 label { display: block; margin-bottom: 7px; color: var(--text-main); font-size: 13px; font-weight: 500; }
-input[type="text"], input[type="password"], input[type="number"], select { width: 100%; min-width: 0; min-height: 38px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--bg-card); color: var(--text-main); }
+input[type="text"], input[type="url"], input[type="password"], input[type="number"], select { width: 100%; min-width: 0; min-height: 38px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--bg-card); color: var(--text-main); }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
 input::placeholder, textarea::placeholder { color: var(--text-sub); }
 button:focus-visible, a:focus-visible, [role="button"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
@@ -56,6 +56,18 @@ a [data-icon] { margin-left: 5px; }
 .server-address { margin-top: 5px; font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--text-sub); }
 .server-actions { display: flex; gap: 4px; }
 .server-form { margin-top: 18px; border-color: var(--primary); }
+.setup-notice { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 16px; margin-bottom: 16px; background: var(--warning-bg); border-radius: var(--radius); }
+.setup-notice[hidden], .rule-conflict-details[hidden] { display: none; }
+.setup-notice strong { color: var(--text-main); font-size: 14px; }
+.route-test { margin-top: 20px; }
+.route-test summary, .proxy-advanced summary { cursor: pointer; color: var(--text-main); font-size: 14px; font-weight: 500; }
+.route-test label, .proxy-advanced label { margin-top: 16px; }
+.proxy-advanced select { max-width: 100%; }
+.proxy-advanced .actions { margin-top: 12px; }
+.rule-conflict-details { padding: 10px 12px; margin: 12px 0; background: var(--warning-bg); border-radius: var(--radius-sm); color: var(--text-main); font-size: 13px; line-height: 1.6; }
+.rule-conflict-details p + p { margin-top: 8px; }
+.rule-conflict-details a { margin-left: 8px; white-space: nowrap; }
+.rule-item.rule-highlight { background: var(--primary-light); box-shadow: inset 3px 0 var(--primary); }
 .rule-type { max-width: 320px; margin-bottom: 16px; }
 .rule-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
 .rule-toolbar input { flex: 1; }

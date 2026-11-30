@@ -2,7 +2,9 @@
 (function (root) {
   'use strict';
   const BACKUP_VERSION = 5;
-  const BACKUP_FIELDS = ['userRules', 'userWhitelist', 'serverList', 'activeServerId', 'gfwlistUrl'];
+  const BACKUP_FIELDS = ['userRules', 'userWhitelist', 'serverList', 'activeServerId', 'gfwlistUrl', 'proxyFallbackDirect', 'ruleAnnotations'];
+  const ANNOTATION_TYPES = ['userRules', 'userWhitelist', 'tempRules'];
+  const ANNOTATION_LIMITS = Object.freeze({ entries: 1000, note: 300, group: 40, text: 131072 });
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   function reject(code, field, index) {
     const error = new Error(code);
@@ -62,6 +64,59 @@
     if (!Number.isInteger(server.port) || server.port < 1 || server.port > 65535) reject('invalid_server', 'port');
     return { id: server.id, name: server.name.trim(), scheme: server.scheme.toUpperCase(), host: normalizeHost(server.host), port: server.port };
   }
+  function validateRuleAnnotations(value, options = {}) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1 ||
+        !Array.isArray(value.entries) || value.entries.length > ANNOTATION_LIMITS.entries) reject('invalid_annotations', 'ruleAnnotations');
+    const entries = []; const seen = new Set(); let textLength = 0;
+    for (const entry of value.entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !ANNOTATION_TYPES.includes(entry.type) ||
+          typeof entry.note !== 'string' || entry.note.length > ANNOTATION_LIMITS.note || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(entry.note) ||
+          typeof entry.group !== 'string' || entry.group.length > ANNOTATION_LIMITS.group || /[\u0000-\u001f\u007f]/.test(entry.group)) reject('invalid_annotations', 'ruleAnnotations');
+      let rule;
+      try { rule = normalizeRule(entry.rule, entry.type !== 'userWhitelist'); }
+      catch (_) { reject('invalid_annotations', 'ruleAnnotations'); }
+      const key = entry.type + ':' + rule;
+      if (seen.has(key)) reject('invalid_annotations', 'ruleAnnotations');
+      seen.add(key);
+      const note = entry.note.trim(); const group = entry.group.trim();
+      textLength += note.length + group.length;
+      if (textLength > ANNOTATION_LIMITS.text) reject('invalid_annotations', 'ruleAnnotations');
+      if ((!options.permanentOnly || entry.type !== 'tempRules') && (note || group)) entries.push({ type: entry.type, rule, note, group });
+    }
+    return { version: 1, entries };
+  }
+  function exportPermanentAnnotations(value, config = {}) {
+    const clean = validateRuleAnnotations(value === undefined ? { version: 1, entries: [] } : value, { permanentOnly: true });
+    const active = Object.fromEntries(['userRules', 'userWhitelist'].map(type => [type,
+      new Set(validateRules(config[type] || [], { allowWildcards: type === 'userRules' }))]));
+    return { version: 1, entries: clean.entries.filter(entry => active[entry.type].has(entry.rule)) };
+  }
+  function mergePermanentAnnotations(local, remote) {
+    const existing = validateRuleAnnotations(local === undefined ? { version: 1, entries: [] } : local);
+    const incoming = validateRuleAnnotations(remote, { permanentOnly: true });
+    return validateRuleAnnotations({ version: 1, entries: [...incoming.entries,
+      ...existing.entries.filter(entry => entry.type === 'tempRules')] });
+  }
+  function validateGfwPrevious(value) {
+    if (value === null) return null;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1 ||
+        !Array.isArray(value.domains) || !value.domains.length ||
+        typeof value.url !== 'string' || value.url.length > 4096 ||
+        typeof value.lastUpdate !== 'string' || value.lastUpdate.length > 200 ||
+        !Number.isSafeInteger(value.createdAt) || value.createdAt < 0) reject('invalid_configuration', 'gfwPrevious');
+    let url = '';
+    if (value.url) {
+      try {
+        const parsed = new URL(value.url);
+        if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password) reject('invalid_configuration', 'gfwPrevious');
+        url = parsed.href;
+      } catch (_) { reject('invalid_configuration', 'gfwPrevious'); }
+    }
+    let domains;
+    try { domains = validateRules(value.domains, { allowWildcards: false }); }
+    catch (_) { reject('invalid_configuration', 'gfwPrevious'); }
+    return { version: 1, domains, url, lastUpdate: value.lastUpdate, createdAt: value.createdAt };
+  }
   function validateBackup(remote) {
     if (!remote || typeof remote !== 'object' || Array.isArray(remote)) reject('invalid_backup');
     // Versions 1–5 accept the same recognized core fields.
@@ -78,6 +133,11 @@
           if (new Set(config[field].map(server => server.id)).size !== config[field].length) reject('invalid_backup', field);
         } else if (field === 'activeServerId') {
           if (typeof remote[field] !== 'string' || (remote[field] && !/^[a-zA-Z0-9_-]{1,128}$/.test(remote[field]))) reject('invalid_backup', field);
+          config[field] = remote[field];
+        } else if (field === 'ruleAnnotations') {
+          config[field] = validateRuleAnnotations(remote[field], { permanentOnly: true });
+        } else if (field === 'proxyFallbackDirect') {
+          if (typeof remote[field] !== 'boolean') reject('invalid_backup', field);
           config[field] = remote[field];
         } else {
           if (typeof remote[field] !== 'string' || remote[field].length > 4096) reject('invalid_backup', field);
@@ -101,12 +161,13 @@
   function summarizeBackup(config, local = {}) {
     return { fields: BACKUP_FIELDS.filter(field => own(config, field)).map(field => ({
       key: field,
-      previousCount: Array.isArray(local[field]) ? local[field].length : null,
-      count: Array.isArray(config[field]) ? config[field].length : null,
-      clears: Array.isArray(config[field]) && config[field].length === 0,
+      previousCount: field === 'ruleAnnotations' ? (local[field] && Array.isArray(local[field].entries) ? local[field].entries.filter(entry => entry.type !== 'tempRules').length : 0) : Array.isArray(local[field]) ? local[field].length : null,
+      count: field === 'ruleAnnotations' ? config[field].entries.length : Array.isArray(config[field]) ? config[field].length : null,
+      clears: field === 'ruleAnnotations' ? config[field].entries.length === 0 : Array.isArray(config[field]) && config[field].length === 0,
     })) };
   }
-  const api = { BACKUP_VERSION, BACKUP_FIELDS, validateBackup, validateRules, validateServer, summarizeBackup };
+  const api = { BACKUP_VERSION, BACKUP_FIELDS, ANNOTATION_LIMITS, validateBackup, validateRules, validateServer, summarizeBackup,
+    validateRuleAnnotations, exportPermanentAnnotations, mergePermanentAnnotations, validateGfwPrevious };
   root.ProxySwitchConfiguration = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

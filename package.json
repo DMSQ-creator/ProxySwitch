@@ -1,6 +1,6 @@
 {
   "name": "proxyswitch",
-  "version": "7.14.0",
+  "version": "7.16.0",
   "private": true,
   "description": "Development checks for the ProxySwitch browser extension",
   "scripts": {

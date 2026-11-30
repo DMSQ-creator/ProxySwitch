@@ -23,7 +23,8 @@ function createWorker({ mode = 'pac_script', noServer = false, control = 'contro
     runtime: {
       lastError: null,
       getManifest: () => ({ version: 'test' }),
-      onInstalled: event,
+      onInstalled: { addListener(listener) { state.onInstalled = listener; } },
+      openOptionsPage() { state.optionsOpened = (state.optionsOpened || 0) + 1; },
       onStartup: { addListener(listener) { state.onStartup = listener; } },
       onConnect: event,
       onMessage: { addListener(listener) { messageListener = listener; } },
@@ -624,4 +625,113 @@ test('timed-out proxy release keeps configuration and retains its lease until th
   assert.equal(worker.locked(), false);
   assert.equal(worker.state.proxyClears.length, 1);
   assert.deepEqual(worker.data.userRules, ['example.com'], 'a release timeout must not silently continue to erase configuration');
+});
+
+test('new installation seeds an unconfirmed SOCKS5 127.0.0.1:1080 server without overwriting upgrades or existing servers', async () => {
+  const fresh = createWorker({ noServer: true });
+  await fresh.state.onInstalled({ reason: 'install' });
+  assert.deepEqual(JSON.parse(JSON.stringify(fresh.data.serverList)), [
+    { id: 'test-id', name: 'Default', scheme: 'SOCKS5', host: '127.0.0.1', port: 1080 },
+  ]);
+  assert.equal(fresh.data.activeServerId, 'test-id');
+  assert.equal(fresh.data.serverSetupPending, true);
+  assert.equal(fresh.state.optionsOpened, 1);
+  for (const reason of ['update', 'install']) {
+    const existing = createWorker();
+    const original = JSON.stringify(existing.data.serverList);
+    await existing.state.onInstalled({ reason });
+    assert.equal(JSON.stringify(existing.data.serverList), original);
+    assert.equal(existing.data.activeServerId, 'main');
+    assert.equal(existing.data.serverSetupPending, undefined);
+  }
+  const upgradeEmpty = createWorker({ noServer: true });
+  await upgradeEmpty.state.onInstalled({ reason: 'update' });
+  assert.deepEqual(upgradeEmpty.data.serverList, []);
+  assert.equal(upgradeEmpty.data.serverSetupPending, undefined);
+});
+
+test('fallback preference changes regenerate and apply the current PAC without changing other routes', async () => {
+  const worker = createWorker();
+  await worker.refresh();
+  const before = worker.data.pacScriptData;
+  assert.match(route(before, 'example.com'), /; DIRECT$/);
+  worker.data.proxyFallbackDirect = false;
+  worker.state.storageChanged({ proxyFallbackDirect: { newValue: false } }, 'local');
+  await worker.maintenance();
+  assert.notEqual(worker.data.pacScriptData, before);
+  assert.equal(worker.state.value.pacScript.mandatory, true);
+  assert.doesNotMatch(route(worker.state.value.pacScript.data, 'example.com'), /DIRECT/);
+  assert.equal(route(worker.state.value.pacScript.data, 'docs.example.com'), 'DIRECT');
+  assert.equal(route(worker.state.value.pacScript.data, 'unmatched.example'), 'DIRECT');
+  assert.equal(route(worker.state.value.pacScript.data, '10.1.2.3'), 'DIRECT');
+  worker.data.proxyFallbackDirect = true;
+  worker.state.storageChanged({ proxyFallbackDirect: { oldValue: false, newValue: true } }, 'local');
+  await worker.maintenance();
+  assert.match(route(worker.state.value.pacScript.data, 'example.com'), /; DIRECT$/);
+  assert.equal(worker.state.value.pacScript.mandatory, false);
+});
+
+test('strict PAC is mandatory and maintenance corrects an absent mandatory flag even when its source is identical', async () => {
+  const worker = createWorker();
+  worker.data.proxyFallbackDirect = false;
+  assert.equal((await worker.selectMode('pac_script')).success, true);
+  assert.equal(worker.state.value.pacScript.mandatory, true);
+  const before = worker.state.value.pacScript.data;
+  delete worker.state.value.pacScript.mandatory;
+  const writes = worker.state.writes.length;
+  await worker.maintenance();
+  assert.equal(worker.state.writes.length, writes + 1);
+  assert.equal(worker.state.value.pacScript.data, before);
+  assert.equal(worker.state.value.pacScript.mandatory, true);
+  worker.state.control = 'controlled_by_other_extensions';
+  delete worker.state.value.pacScript.mandatory;
+  await worker.maintenance();
+  assert.equal(worker.state.writes.length, writes + 1, 'mandatory policy never takes over another proxy controller');
+  assert.equal(worker.state.value.pacScript.mandatory, undefined);
+});
+
+test('refresh acknowledges the applied policy and observed control without claiming a system setting is owned PAC', async () => {
+  const worker = createWorker();
+  worker.data.proxyFallbackDirect = false;
+  const response = await worker.refresh();
+  assert.equal(response.success, true);
+  assert.equal(response.proxyFallbackDirect, false);
+  assert.equal(response.mode, 'pac_script');
+  assert.equal(response.levelOfControl, 'controlled_by_this_extension');
+  await worker.selectMode('system');
+  const savedForLater = await worker.refresh();
+  assert.equal(savedForLater.success, true);
+  assert.equal(savedForLater.proxyFallbackDirect, false);
+  assert.equal(savedForLater.mode, 'system');
+});
+
+test('fallback changes pending behind an older PAC write are applied from the newest settings', async () => {
+  const worker = createWorker();
+  worker.state.fault = { operation: 'storage.set', pending: true };
+  const earlier = worker.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  worker.data.proxyFallbackDirect = false;
+  worker.state.storageChanged({ proxyFallbackDirect: { newValue: false } }, 'local');
+  worker.state.fault = null;
+  worker.state.held.shift()();
+  await earlier;
+  await worker.maintenance();
+  assert.doesNotMatch(route(worker.state.value.pacScript.data, 'example.com'), /DIRECT/);
+});
+
+test('fallback and local setup/test settings do not change global, direct or system mode semantics', async () => {
+  for (const mode of ['fixed_servers', 'direct', 'system']) {
+    const worker = createWorker({ mode });
+    await worker.selectMode(mode);
+    const before = JSON.stringify(worker.state.value);
+    worker.data.proxyFallbackDirect = false;
+    worker.state.storageChanged({ proxyFallbackDirect: { newValue: false } }, 'local');
+    await worker.maintenance();
+    assert.equal(worker.state.mode, mode);
+    assert.equal(JSON.stringify(worker.state.value), before);
+    const writes = worker.state.writes.length;
+    worker.state.storageChanged({ latencyTestUrl: { newValue: 'https://check.example/' }, serverSetupPending: { newValue: false } }, 'local');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(worker.state.writes.length, writes);
+  }
 });

@@ -1,0 +1,25 @@
+.subscription-preview { margin-top: 20px; padding: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-muted); }
+.subscription-preview[hidden], #restoreGfwBtn[hidden] { display: none; }
+.subscription-preview h3 { margin: 0 0 8px; font-size: 16px; }
+.subscription-source, .subscription-examples, #gfwSkippedExamples { overflow-wrap: anywhere; }
+.subscription-summary { font-weight: 600; margin: 12px 0 4px; }
+.subscription-examples p { margin: 8px 0; font-size: 13px; }
+.subscription-warning { padding: 10px 12px; border-radius: 8px; color: var(--warning); background: var(--warning-bg); font-size: 13px; }
+.subscription-preview details { margin-top: 10px; font-size: 13px; color: var(--text-sub); }
+.subscription-preview summary { cursor: pointer; }
+.subscription-preview ul { padding-left: 20px; }
+.subscription-preview li { margin: 6px 0; }
+.subscription-preview .actions { margin-top: 16px; }
+.subscription-auto { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+.subscription-auto summary { cursor: pointer; font-weight: 600; }
+.subscription-auto summary .help-text { margin-left: 10px; font-weight: 400; }
+.subscription-auto > .help-text { margin: 12px 0; }
+.subscription-auto-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 18px 28px; }
+.subscription-auto-controls > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.subscription-auto-controls label { margin: 0; }
+.subscription-auto-controls select { width: auto; min-width: 130px; }
+.subscription-auto-metadata { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 14px 0 0; font-size: 13px; color: var(--text-sub); }
+.subscription-auto-metadata > div { display: flex; gap: 8px; min-width: 0; }
+.subscription-auto-metadata dd { margin: 0; overflow-wrap: anywhere; }
+.subscription-auto .actions { margin-top: 12px; }
+@media (max-width: 520px) { .subscription-preview { padding: 14px; } #section-gfw .source-status > .actions { width: 100%; } #section-gfw .source-status > .actions .btn { flex: 1; } }

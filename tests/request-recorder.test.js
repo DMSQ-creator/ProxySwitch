@@ -305,6 +305,58 @@ test('queued clear is bound to its observed epoch rather than a newly navigated 
   await w.recorder.clear(1, w.snapshot().session.id); assert.equal(w.snapshot().rows.length, 0);
 });
 
+test('refresh verification refuses an obsolete epoch, including navigation during tab lookup', async () => {
+  const w = await enabled();
+  w.start(); await w.tick();
+  const epoch = w.snapshot().session.id;
+  await assert.rejects(w.recorder.reset(1, 'obsolete'), { code: 'session_not_found' });
+  assert.equal(w.snapshot().session.id, epoch);
+  w.hold('tabs.get');
+  const resetting = w.recorder.reset(1, epoch).catch(error => error.code);
+  await w.tick(); assert.equal(w.held.length, 1);
+  w.update(1, { url: 'https://page.example/new-document' });
+  w.start({ requestId: 'new-page', type: 'main_frame', url: 'https://page.example/new-document' });
+  await w.tick();
+  const next = w.snapshot().session.id;
+  assert.notEqual(next, epoch);
+  w.release();
+  assert.equal(await resetting, 'session_not_found');
+  assert.equal(w.snapshot().session.id, next);
+});
+
+test('explicit reset epoch survives the matching reload and retires at the next navigation', async () => {
+  const w = await enabled();
+  w.start({ type: 'main_frame', requestId: 'before', url: 'https://page.example/' });
+  w.done({ type: 'main_frame', requestId: 'before', url: 'https://page.example/' });
+  const fresh = await w.recorder.reset(1, w.snapshot().session.id);
+  w.update(1, { status: 'loading', url: 'https://page.example/' });
+  w.start({ type: 'main_frame', requestId: 'reload', url: 'https://page.example/' });
+  w.done({ type: 'main_frame', requestId: 'reload', url: 'https://page.example/' });
+  w.update(1, { status: 'complete' });
+  assert.equal(w.snapshot().session.id, fresh.session.id);
+  w.start({ type: 'main_frame', requestId: 'unrelated', url: 'https://page.example/other' });
+  assert.notEqual(w.snapshot().session.id, fresh.session.id);
+});
+
+test('latest observed success never erases failures for other requests on a mixed domain', async () => {
+  const w = await enabled();
+  w.start({ requestId: 'broken-image', type: 'image' });
+  w.done({ requestId: 'broken-image', statusCode: 404, type: 'image' });
+  w.start({ requestId: 'socket', type: 'websocket', url: 'wss://resource.example/connect?token=private' });
+  w.headers({ requestId: 'socket', type: 'websocket', url: 'wss://resource.example/connect?token=private', statusCode: 101 });
+  let row = w.snapshot().rows[0];
+  assert.equal(row.httpErrors, 1); assert.equal(row.lastHttpErrorStatus, 404);
+  assert.equal(row.lastResult, 'success'); assert.equal(row.lastResultAt, 100000);
+  w.start({ requestId: 'timeout' }); w.error({ requestId: 'timeout' });
+  row = w.snapshot().rows[0];
+  assert.equal(row.lastResult, 'network_error'); assert.equal(row.failed, 1); assert.equal(row.httpErrors, 1);
+  w.start({ requestId: 'later-image', type: 'image' }); w.done({ requestId: 'later-image', type: 'image' });
+  row = w.snapshot().rows[0];
+  assert.equal(row.lastResult, 'success'); assert.equal(row.failed, 1); assert.equal(row.httpErrors, 1);
+  await w.flush();
+  assert.doesNotMatch(JSON.stringify(w.cache), /private-path|token|connect\?|https?:|wss?:/);
+});
+
 test('invalidation retains stale facts until each domain receives a fresh request', async () => {
   const w = await enabled();
   w.start({ requestId: 'one' }); w.done({ requestId: 'one' });

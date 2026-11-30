@@ -85,11 +85,60 @@ test('backup upload has a strict schema and excludes temporary rules, undo and d
   const f = fixture(t, undefined, { tempRules: ['temporary.example'], diagnosticSession: { hostname: 'private.example' },
     diagnosticRuleUndo: { hosts: ['private.example'], afterDigest: 'private' }, diagnosticUiState: { pendingMutation: { actionId: 'private' } },
     diagnosticAutoCapture: true, diagnosticAutoRecords: { records: [{ hostname: 'private.example' }] },
-    cloudRestoreUndo: { before: { userRules: ['undo.example'] } }, autoSync: false });
+    cloudRestoreUndo: { before: { userRules: ['undo.example'] } }, autoSync: false,
+    proxyFallbackDirect: false, serverSetupPending: true, latencyTestUrl: 'https://private-check.example/' });
   await f.service.ready; await f.service.upload();
   const body = JSON.parse(f.calls.find(call => call.options.method === 'PUT').options.body);
   assert.equal(body.backupVer, 5); assert.deepEqual(body.userRules, ['old.example']);
-  for (const key of ['tempRules', 'davPass', 'gitToken', 'diagnosticSession', 'diagnosticRuleUndo', 'diagnosticUiState', 'diagnosticAutoCapture', 'diagnosticAutoRecords', 'cloudRestoreUndo']) assert.equal(body[key], undefined);
+  assert.equal(body.proxyFallbackDirect, false);
+  for (const key of ['tempRules', 'davPass', 'gitToken', 'diagnosticSession', 'diagnosticRuleUndo', 'diagnosticUiState', 'diagnosticAutoCapture', 'diagnosticAutoRecords', 'cloudRestoreUndo', 'serverSetupPending', 'latencyTestUrl']) assert.equal(body[key], undefined);
+});
+
+test('cloud restore and undo carry fallback policy and keep setup/test preferences local', async t => {
+  const f = fixture(t, { backupVer: 5, proxyFallbackDirect: false, serverSetupPending: true,
+    latencyTestUrl: 'https://remote-test.example/' },
+  { serverSetupPending: false, latencyTestUrl: 'https://local-test.example/' });
+  await f.service.ready;
+  const preview = await f.service.preview();
+  assert.deepEqual(preview.summary.fields.map(field => field.key), ['proxyFallbackDirect']);
+  await f.service.apply(preview.previewId);
+  assert.equal(f.data.proxyFallbackDirect, false);
+  assert.equal(f.data.serverSetupPending, false);
+  assert.equal(f.data.latencyTestUrl, 'https://local-test.example/');
+  assert.equal(f.data.cloudRestoreUndo.before.proxyFallbackDirect, true, 'an absent legacy preference means fallback allowed');
+  await f.service.undo();
+  assert.equal(f.data.proxyFallbackDirect, true);
+  assert.equal(f.refreshes(), 2);
+});
+
+test('restoring a legacy backup preserves strict fallback and policy edits invalidate preview and undo', async t => {
+  const legacy = fixture(t, { backupVer: 1, userRules: ['old-backup.example'] }, { proxyFallbackDirect: false });
+  await legacy.service.ready;
+  await legacy.service.apply((await legacy.service.preview()).previewId);
+  assert.equal(legacy.data.proxyFallbackDirect, false);
+  await legacy.service.undo();
+  assert.equal(legacy.data.proxyFallbackDirect, false);
+  const f = fixture(t, { backupVer: 5, proxyFallbackDirect: false }, { proxyFallbackDirect: true });
+  await f.service.ready;
+  const first = await f.service.preview();
+  f.data.proxyFallbackDirect = false;
+  await assert.rejects(f.service.apply(first.previewId), { code: 'restore_modified' });
+  f.data.proxyFallbackDirect = true;
+  await f.service.apply((await f.service.preview()).previewId);
+  f.data.proxyFallbackDirect = true;
+  await assert.rejects(f.service.undo(), { code: 'restore_modified' });
+});
+
+test('fallback edits trigger backup synchronization while setup/test preferences do not', async t => {
+  const f = fixture(t, undefined, { autoSync: true });
+  await f.service.ready;
+  await f.service.changed({ latencyTestUrl: { newValue: 'https://test.example/' }, serverSetupPending: { newValue: false } });
+  assert.equal(f.data.cloudSyncPending, undefined);
+  f.data.proxyFallbackDirect = false;
+  await f.service.changed({ proxyFallbackDirect: { newValue: false } });
+  assert.ok(f.data.cloudSyncPending);
+  await f.service.flushAuto();
+  assert.equal(JSON.parse(f.calls.find(call => call.options.method === 'PUT').options.body).proxyFallbackDirect, false);
 });
 test('editing during upload retains a durable pending marker and a later upload includes the edit', async t => {
   const f = fixture(t, undefined, { autoSync: true }); await f.service.ready;
@@ -141,4 +190,52 @@ test('queued automatic upload rechecks opt-out after a preceding manual operatio
   await Promise.all([auto, preview]);
   assert.equal(f.calls.filter(call => call.options.method === 'PUT').length, 0);
   assert.ok(f.data.cloudSyncPending);
+});
+
+test('cloud upload exports current permanent notes but excludes temporary/dormant notes and local snapshots', async t => {
+  const annotation = (type, rule, note) => ({ type, rule, note, group: 'Work' });
+  const current = annotation('userRules', 'old.example', 'Explicitly written note');
+  const f = fixture(t, undefined, { ruleAnnotations: { version: 1, entries: [current,
+    annotation('userRules', 'deleted.example', 'Dormant note'), annotation('tempRules', 'session.example', 'Session only')] },
+  gfwPrevious: { version: 1, domains: ['prior.example'], url: '', lastUpdate: '', createdAt: 10 } });
+  await f.service.ready; await f.service.upload();
+  const body = JSON.parse(f.calls.find(call => call.options.method === 'PUT').options.body);
+  assert.deepEqual(body.ruleAnnotations, { version: 1, entries: [current] });
+  assert.equal(body.gfwPrevious, undefined);
+});
+
+test('annotation restore keeps local temporary notes, supports undo and preserves annotations with legacy backups', async t => {
+  const local = { version: 1, entries: [
+    { type: 'userRules', rule: 'old.example', note: 'local', group: '' },
+    { type: 'tempRules', rule: 'session.example', note: 'local session', group: 'Session' },
+  ] };
+  const remote = { version: 1, entries: [{ type: 'userWhitelist', rule: 'direct.example', note: 'remote', group: 'Work' }] };
+  const f = fixture(t, { backupVer: 5, ruleAnnotations: remote }, { ruleAnnotations: local, tempRules: ['session.example'] });
+  await f.service.ready;
+  const preview = await f.service.preview();
+  assert.deepEqual(preview.summary.fields.map(item => item.key), ['ruleAnnotations']);
+  await f.service.apply(preview.previewId);
+  assert.deepEqual(f.data.ruleAnnotations.entries, [...remote.entries, local.entries[1]]);
+  await f.service.undo();
+  assert.deepEqual(f.data.ruleAnnotations, local);
+  const legacy = fixture(t, { backupVer: 1, userRules: ['new.example'] }, { ruleAnnotations: local });
+  await legacy.service.ready;
+  await legacy.service.apply((await legacy.service.preview()).previewId);
+  assert.deepEqual(legacy.data.ruleAnnotations, local);
+});
+
+test('temporary note-only edits stay local while permanent note edits schedule backup and invalidate stale restore', async t => {
+  const temporary = { type: 'tempRules', rule: 'session.example', note: 'session', group: '' };
+  const f = fixture(t, { backupVer: 5, ruleAnnotations: { version: 1, entries: [] } }, { autoSync: true });
+  await f.service.ready;
+  const onlyTemp = { version: 1, entries: [temporary] };
+  await f.service.changed({ ruleAnnotations: { oldValue: undefined, newValue: onlyTemp } });
+  assert.equal(f.data.cloudSyncPending, undefined);
+  f.data.ruleAnnotations = onlyTemp;
+  const preview = await f.service.preview();
+  const permanent = { version: 1, entries: [temporary, { type: 'userRules', rule: 'old.example', note: 'new note', group: '' }] };
+  f.data.ruleAnnotations = permanent;
+  await f.service.changed({ ruleAnnotations: { oldValue: onlyTemp, newValue: permanent } });
+  assert.ok(f.data.cloudSyncPending);
+  await assert.rejects(f.service.apply(preview.previewId), { code: 'restore_modified' });
 });

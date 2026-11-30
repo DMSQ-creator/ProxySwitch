@@ -3,7 +3,7 @@
 PSL.checkpoint('options', 'options.script_entered', { readyState: document.readyState });
 
 const DEFAULT_GFWLIST_URL = 'https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt';
-const LATENCY_TEST_URL = 'http://www.gstatic.com/generate_204';
+const LATENCY_TEST_URL = 'https://www.gstatic.com/generate_204';
 const MAX_DISPLAY_RULES = 500;
 
 let currentSection = 'server'; 
@@ -23,6 +23,10 @@ let activeRuleEditor = null;
 let ruleUndo = null;
 let toastTimer = null;
 let lastCloudAction = null;
+let highlightedRule = '';
+let fallbackSavePending = false;
+let ruleAnnotationsUI = null;
+let currentRuleGroup = '';
 const feedbackTimers = new Map();
 
 // Draft fields remain editable during writes and never become the comparison
@@ -57,6 +61,8 @@ function acknowledgeDrafts(submitted) {
 function hasUnsavedConfigurationDrafts() {
   return [...formDrafts.keys()].some(isDraft) ||
     $('#serverForm').style.display === 'block' || !!activeRuleEditor ||
+    !!(ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) ||
+    !!gfwStagedUpdate || gfwDownloadPending ||
     !!$('#ruleAddInput').value.trim();
 }
 
@@ -145,12 +151,16 @@ function writeConfiguration(items, callback, options = {}) {
   // mutating allData arrays, which must never change the comparison baseline.
   const submitted = cloneConfigurationValue(items);
   const expectedKeys = new Set(Object.keys(submitted));
+  for (const key of options.expectedKeys || []) expectedKeys.add(key);
+  for (const key of Object.keys(options.expected || {})) expectedKeys.add(key);
   // Conflict checks and server selection depend on values we do not write.
   // Compare those dependencies inside the same backend mutation lease.
   if (expectedKeys.has('userRules')) expectedKeys.add('userWhitelist');
   if (expectedKeys.has('userWhitelist')) expectedKeys.add('userRules');
   if (expectedKeys.has('activeServerId')) expectedKeys.add('serverList');
+  if (expectedKeys.has('serverSetupPending')) { expectedKeys.add('serverList'); expectedKeys.add('activeServerId'); }
   const expected = Object.fromEntries([...expectedKeys].map(key => [key,
+    Object.prototype.hasOwnProperty.call(options.expected || {}, key) ? cloneConfigurationValue(options.expected[key]) :
     Object.prototype.hasOwnProperty.call(configurationBaseline, key)
       ? { exists: true, value: cloneConfigurationValue(configurationBaseline[key]) }
       : { exists: false },
@@ -200,8 +210,8 @@ function writeConfiguration(items, callback, options = {}) {
   return true;
 }
 
-function commitConfiguration(items, statusId) {
-  return new Promise(resolve => writeConfiguration(items, () => resolve(true), { statusId, onFailure: () => resolve(false) }));
+function commitConfiguration(items, statusId, options = {}) {
+  return new Promise(resolve => writeConfiguration(items, () => resolve(true), { ...options, statusId, onFailure: () => resolve(false) }));
 }
 
 function offerConfigurationReload(statusId) {
@@ -366,6 +376,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   initServerModule();
   initRuleModule();
+  if (globalThis.ProxySwitchRuleQuery) ProxySwitchRuleQuery.mount({ document, chrome, getConfiguration: readConfigurationSnapshot, t: i18n });
   initGfwModule();
   initSyncModule();
   initGeneralModule(); // 这里会初始化语言下拉框
@@ -379,8 +390,27 @@ document.addEventListener('DOMContentLoaded', async () => {
 // Diagnostics can link directly to rule management without changing any rules.
 function navigateToOptionsHash() {
   const target = window.location.hash.slice(1);
+  if (target === 'rules') {
+    const params = new URLSearchParams(window.location.search || '');
+    const type = params.get('ruleType'), rule = params.get('rule');
+    if (['userRules', 'userWhitelist', 'tempRules'].includes(type) && rule && rule.length <= 253) {
+      try {
+        const normalized = ProxySwitchConfiguration.validateRules([rule], { allowWildcards: type === 'userRules' })[0];
+        if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft() || $('#ruleAddInput').value.trim()) {
+          showToast(i18n('msgDraftsUnsaved'), { kind: 'warning', target: 'ruleOperationStatus' });
+          return;
+        }
+        currentRuleType = type;
+        $('#ruleTypeSelect').value = type;
+        $('#ruleSearch').value = normalized;
+        highlightedRule = normalized;
+        currentRuleGroup = '';
+      } catch (_) { /* Untrusted deep links cannot change the selected list. */ }
+    }
+  }
   const item = Array.from($$('.menu-item')).find(entry => entry.dataset.target === target);
   if (item) item.click();
+  if (target === 'rules' && highlightedRule) showRuleConflicts(highlightedRule);
 }
 
 // --- 翻译函数 (保持之前的修复版) ---
@@ -441,6 +471,9 @@ async function loadAllData() {
       const protectedKeys = new Set([...formDrafts.values()].filter(draft => draft.read() !== draft.rendered).map(draft => draft.key));
       if ($('#serverForm')?.style.display === 'block') { protectedKeys.add('serverList'); protectedKeys.add('activeServerId'); }
       if (activeRuleEditor) protectedKeys.add(activeRuleEditor.type);
+      if (ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) {
+        ['ruleAnnotations', 'userRules', 'userWhitelist', 'tempRules'].forEach(key => protectedKeys.add(key));
+      }
       const priorBaseline = configurationBaseline;
       allData = items || {};
       configurationBaseline = cloneConfigurationValue(allData);
@@ -482,6 +515,7 @@ function renderAll() {
   if (currentSection === 'rules') renderRuleList();
   
   updateGfwStatus(allData.ruleCount, allData.lastUpdate);
+  renderAutoGfwSettings();
   if (allData.lastSyncTime) updateSyncUI(allData.lastSyncTime);
   
   const gfwInput = $('#gfwUrlInput');
@@ -497,6 +531,8 @@ function renderAll() {
   
   renderField('syncProvider', allData.syncProvider || 'github');
   renderField('autoSync', allData.autoSync || false, true);
+  renderField('latencyTestUrl', allData.latencyTestUrl || LATENCY_TEST_URL);
+  renderField('proxyFallbackDirect', String(allData.proxyFallbackDirect !== false));
   updateCloudUndoUI();
   switchSyncPanel();
 }
@@ -529,6 +565,38 @@ function initServerModule() {
   $('#addServerBtn').onclick = () => openServerEdit(null);
   $('#cancelServerItemBtn').onclick = closeServerEdit;
   $('#saveServerItemBtn').onclick = saveServer;
+  $('#latencyTestUrl').value = allData.latencyTestUrl || LATENCY_TEST_URL;
+  bindDraft('latencyTestUrl', 'latencyTestUrl');
+  $('#proxyFallbackDirect').value = String(allData.proxyFallbackDirect !== false);
+  bindDraft('proxyFallbackDirect', 'proxyFallbackDirect');
+  $('#saveProxyFallbackBtn').onclick = () => {
+    if (fallbackSavePending || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
+    const value = $('#proxyFallbackDirect').value === 'true';
+    const choice = i18n(value ? 'optAllowDirectFallback' : 'optFailProxyConnection');
+    fallbackSavePending = true;
+    const controls = lockControls([$('#saveProxyFallbackBtn')]);
+    const finish = () => { fallbackSavePending = false; unlockControls(controls); };
+    writeConfiguration({ proxyFallbackDirect: value }, async () => {
+      const draft = formDrafts.get('proxyFallbackDirect');
+      if (draft && draft.read() === String(value)) draft.rendered = draft.read();
+      try {
+        setOperationStatus('fallbackOperationStatus', i18n('msgFallbackApplying').replace('%CHOICE%', choice), 'working');
+        const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 8000, 'REFRESH_PROXY', { recordPerformance: false });
+        const confirmed = !!(result?.success && result.mode && result.proxyFallbackDirect === value);
+        const applied = confirmed && result.mode === 'pac_script' && result.levelOfControl === 'controlled_by_this_extension';
+        setOperationStatus('fallbackOperationStatus', i18n(!confirmed ? 'msgFallbackApplyPending' : applied ? 'msgFallbackApplied' : 'msgFallbackInactive').replace('%CHOICE%', choice), confirmed ? 'success' : 'warning');
+      } finally { finish(); }
+    }, { statusId: 'fallbackOperationStatus', onFailure: finish });
+  };
+  $('#editSetupServerBtn').onclick = () => openServerEdit(allData.activeServerId || allData.serverList?.[0]?.id || null);
+  $('#confirmServerSetupBtn').onclick = () => {
+    const server = (allData.serverList || []).find(item => item.id === allData.activeServerId);
+    if (!server || $('#serverForm').style.display === 'block') {
+      showToast(i18n('msgSetupSaveDraft'), { kind: 'warning', target: 'serverOperationStatus' });
+      return;
+    }
+    writeConfiguration({ serverSetupPending: false }, renderServerList, { statusId: 'serverOperationStatus' });
+  };
   ['editName', 'editScheme', 'editHost', 'editPort'].forEach(id => $('#' + id).addEventListener('keydown', event => {
     if (event.isComposing) return;
     if (event.key === 'Escape') { event.preventDefault(); closeServerEdit(); }
@@ -538,7 +606,18 @@ function initServerModule() {
   $('#testLatencyBtn').onclick = async () => {
     const testButton = $('#testLatencyBtn');
     if (testButton.disabled || diagnosticReadOnlyMode || !allDataAvailable) return;
+    let target;
+    const targetDraft = $('#latencyTestUrl').value;
+    try { target = validateLatencyTarget(targetDraft); }
+    catch (_) { showToast(i18n('msgInvalidTestTarget'), { kind: 'error', target: 'serverOperationStatus' }); $('#latencyTestUrl').focus(); return; }
     testButton.disabled = true;
+    if (target !== (allData.latencyTestUrl || LATENCY_TEST_URL) && !(await commitConfiguration({ latencyTestUrl: target }, 'serverOperationStatus'))) {
+      releaseControlBusy(testButton); return;
+    }
+    if ($('#latencyTestUrl').value === targetDraft) {
+      $('#latencyTestUrl').value = target;
+      formDrafts.get('latencyTestUrl').rendered = target;
+    }
     let config;
     try {
       config = await new Promise((resolve, reject) => {
@@ -558,9 +637,10 @@ function initServerModule() {
     }
     const mode = config.value.mode;
     
-    if (mode === 'direct' || mode === 'system') {
-      if (!confirm(i18n("msgWarnDirect"))) { releaseControlBusy(testButton); return; }
-    }
+    const modeLabel = i18n(({ pac_script: 'popModeAuto', fixed_servers: 'popModeGlobal', direct: 'popModeDirect', system: 'popModeSystem' })[mode] || 'msgUnknownRoute');
+    const context = $('#latencyContext');
+    context.textContent = i18n('txtRouteTestContext').replace('%MODE%', modeLabel).replace('%URL%', target);
+    context.hidden = false;
     const resEl = $('#latencyResult');
     resEl.style.display = 'block';
     resEl.style.color = 'var(--text-sub)';
@@ -572,9 +652,11 @@ function initServerModule() {
     const timeoutId = setTimeout(() => controller.abort(), 5000);
 
     try {
-      await fetch(`${LATENCY_TEST_URL}?t=${Date.now()}`, { 
+      const response = await fetch(target, {
         mode: 'no-cors', 
         cache: 'no-store', 
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         signal: controller.signal 
       });
       
@@ -584,11 +666,16 @@ function initServerModule() {
       if (ms > 500) color = 'var(--warning)';
       if (ms > 1500) color = 'var(--danger)';
       resEl.style.color = color;
-      resEl.textContent = i18n('msgSuccessLatency').replace('%MS%', ms);
+      const opaque = response.type === 'opaque' || response.type === 'opaqueredirect';
+      const verified = !opaque && response.status >= 200 && response.status < 400;
+      resEl.textContent = i18n(opaque ? 'msgRouteOpaque' : verified ? 'msgRouteHttpSuccess' : 'msgRouteHttpFailure').replace('%MS%', ms).replace('%STATUS%', response.status);
+      if (opaque) resEl.style.color = 'var(--text-sub)';
+      else if (!verified) resEl.style.color = 'var(--warning)';
+      PSL.checkpoint('options', 'options.route_test', { outcome: opaque ? 'opaque' : verified ? 'http_success' : 'http_error', mode, durationMs: ms, status: opaque ? 0 : response.status });
     } catch (error) {
-      PSL.error('options', 'Latency test failed', error.message);
       const isTimeout = error.name === 'AbortError';
-      const errorMsg = isTimeout ? i18n("msgTimeout") : i18n("msgFail");
+      PSL.checkpoint('options', 'options.route_test', { outcome: isTimeout ? 'timeout' : 'connection_failed', mode, durationMs: Date.now() - start });
+      const errorMsg = i18n(isTimeout ? 'msgRouteTestTimeout' : 'msgRouteTestFailed');
       resEl.style.color = 'var(--danger)';
       resEl.textContent = errorMsg;
     } finally {
@@ -598,11 +685,22 @@ function initServerModule() {
   };
 }
 
+function validateLatencyTarget(value) {
+  const raw = String(value || '').trim();
+  const url = new URL(raw);
+  if (raw.length > 2048 || url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) throw new Error('invalid_test_target');
+  return url.href;
+}
+
 function renderServerList() {
   const container = $('#serverListContainer');
   container.innerHTML = '';
   const servers = Array.isArray(allData.serverList) ? allData.serverList : [];
   const activeId = allData.activeServerId;
+  const setup = $('#serverSetupNotice');
+  setup.hidden = allData.serverSetupPending !== true;
+  const active = servers.find(item => item.id === activeId);
+  $('#serverSetupDescription').textContent = i18n('txtServerSetup').replace('%ADDRESS%', active ? `${active.scheme}://${active.host}:${active.port}` : i18n('msgNoServers'));
 
   if (servers.length === 0) {
     const empty = document.createElement('p');
@@ -666,7 +764,7 @@ function openServerEdit(id) {
     $('#editName').value = i18n("msgNewServer");
     $('#editScheme').value = "SOCKS5";
     $('#editHost').value = "127.0.0.1";
-    $('#editPort').value = "10808";
+    $('#editPort').value = "1080";
   }
   $('#editName').focus();
 }
@@ -717,7 +815,9 @@ function saveServer() {
   
   const submittedForm = ['editName', 'editScheme', 'editHost', 'editPort'].map(id => $('#' + id).value);
   const submittedGeneration = serverEditGeneration;
-  writeConfiguration({ serverList: list, activeServerId: allData.activeServerId || list[0]?.id || '' }, () => {
+  const activeServerId = allData.activeServerId || list[0]?.id || '';
+  const setupConfirmation = allData.serverSetupPending === true && newSrv.id === activeServerId ? { serverSetupPending: false } : {};
+  writeConfiguration({ serverList: list, activeServerId, ...setupConfirmation }, () => {
     // Typing may continue during the round-trip. Do not close over a newer edit.
     if (serverEditGeneration === submittedGeneration) {
       if (submittedForm.every((value, index) => value === $('#' + ['editName', 'editScheme', 'editHost', 'editPort'][index]).value)) closeServerEdit();
@@ -740,17 +840,36 @@ function deleteServer(id) {
 }
 
 function initRuleModule() {
+  if (globalThis.ProxySwitchRuleAnnotationsUI) {
+    ruleAnnotationsUI = ProxySwitchRuleAnnotationsUI.create({
+      readConfig: () => allData, t: i18n,
+      canEdit: () => !activeRuleEditor && !configurationWritePending && !diagnosticReadOnlyMode && allDataAvailable,
+      save: (items, options = {}) => commitConfiguration(items, 'ruleOperationStatus', { ...options, expectedKeys: ['userRules', 'userWhitelist', 'tempRules'] }),
+      onDraftChange: dirty => { if (!dirty && ruleAnnotationsUI && !ruleAnnotationsUI.hasDraft()) renderRuleList(); },
+    });
+  }
   $('#ruleTypeSelect').onchange = (e) => {
-    if (activeRuleEditor) { e.target.value = currentRuleType; showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
-    currentRuleType = e.target.value; renderRuleList();
+    if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft() || $('#ruleAddInput').value.trim()) { e.target.value = currentRuleType; showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
+    currentRuleType = e.target.value; currentRuleGroup = ''; highlightedRule = ''; showRuleConflicts(''); renderRuleList();
+  };
+  const groupFilter = $('#ruleGroupFilter');
+  if (groupFilter) groupFilter.onchange = () => {
+    if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) {
+      groupFilter.value = currentRuleGroup; showToast(i18n('msgDraftsUnsaved'), { kind: 'warning', target: 'ruleOperationStatus' }); return;
+    }
+    currentRuleGroup = groupFilter.value; renderRuleList();
   };
   $('#ruleSearch').addEventListener('input', () => { if (!activeRuleEditor) renderRuleList(); });
   $('#ruleAddBtn').onclick = addRuleFromInput;
+  $('#ruleAddInput').addEventListener('input', () => {
+    try { showRuleConflicts(normalizeEnteredRule($('#ruleAddInput').value, currentRuleType)); }
+    catch (_) { showRuleConflicts(''); }
+  });
   $('#ruleAddInput').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addRuleFromInput(); } });
   $('#ruleClearBtn').onclick = () => {
     if (confirm(i18n("msgConfirmClearRules"))) {
       const type = currentRuleType;
-      if (activeRuleEditor) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
+      if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
       const previous = cloneConfigurationValue(allData[type] || []);
       if (!previous.length) return;
       writeConfiguration({ [type]: [] }, () => {
@@ -767,7 +886,10 @@ function initRuleModule() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = `proxyswitch_${currentRuleType}.json`; a.click();
   };
-  $('#ruleImportBtn').onclick = () => $('#ruleFile').click();
+  $('#ruleImportBtn').onclick = () => {
+    if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) { showToast(i18n('msgDraftsUnsaved'), { kind: 'warning', target: 'ruleOperationStatus' }); return; }
+    $('#ruleFile').click();
+  };
   $('#ruleFile').onchange = (e) => {
     const file = e.target.files[0]; if (!file) return;
     const reader = new FileReader();
@@ -778,11 +900,13 @@ function initRuleModule() {
         const rules = ProxySwitchConfiguration.validateRules(data, { allowWildcards: type === 'userRules' });
         const existing = ProxySwitchConfiguration.validateRules(allData[type] || [], { allowWildcards: type === 'userRules' });
         const otherType = type === 'userWhitelist' ? 'userRules' : 'userWhitelist';
-        const opposite = new Set(allData[otherType] || []);
         const oppositeBefore = JSON.stringify(allData[otherType] || []);
         const additions = rules.filter(rule => !existing.includes(rule));
         const duplicateCount = data.length - additions.length;
-        const conflicts = additions.filter(rule => opposite.has(rule)).length;
+        const conflictRules = prepareRuleConflicts();
+        // Import counts only need to know whether each new rule overlaps. Reuse
+        // the manual-rule maps for the batch; subscriptions cannot conflict here.
+        const conflicts = additions.filter(rule => findRuleConflicts(rule, type, conflictRules, { limit: 1 }).length).length;
         const text = i18n('msgImportPreview').replace('%NEW%', additions.length).replace('%DUPLICATES%', duplicateCount).replace('%CONFLICTS%', conflicts);
         if (!(await confirmConfiguration(i18n('titleImportPreview'), [text, i18n('txtImportConflictHint')], 'btnConfirmImport'))) return;
         if (!additions.length) { showToast(i18n('msgImportNoChanges')); return; }
@@ -835,7 +959,7 @@ function registerRuleUndo(type, previous) {
 }
 
 function undoRuleRemoval() {
-  if (!ruleUndo || activeRuleEditor) return;
+  if (!ruleUndo || activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) return;
   const snapshot = ruleUndo;
   // The UI may have changed its own rules since deletion. Never restore an old
   // whole-list snapshot on top of those changes (or another page's changes).
@@ -850,27 +974,85 @@ function undoRuleRemoval() {
   }, { statusId: 'ruleOperationStatus' });
 }
 
-function checkConflict(domain) {
-  const otherType = currentRuleType === 'userRules' ? 'userWhitelist' : 'userRules';
-  const otherList = allData[otherType] || [];
-  if (otherList.includes(domain)) {
-    const typeName = otherType === 'userRules' ? i18n("typeBlacklist") : i18n("typeWhitelist");
-    return i18n("msgConflict").replace('%TYPE%', typeName);
+function prepareRuleConflicts() {
+  return ProxySwitchRouting.prepare({ userRules: allData.userRules, userWhitelist: allData.userWhitelist });
+}
+
+function findRuleConflicts(domain, type = currentRuleType, prepared, options) {
+  if (!domain) return [];
+  return ProxySwitchRouting.findConflicts(domain, prepared || prepareRuleConflicts(), type === 'userWhitelist' ? 'direct' : 'proxy', options);
+}
+
+function describeRuleConflict(conflict) {
+  const relation = i18n(({ exact: 'txtRuleExact', parent: 'txtRuleParent', child: 'txtRuleChild', overlap: 'txtRuleOverlap' })[conflict.relation] || 'txtRuleOverlap');
+  return i18n(conflict.source === 'whitelist' ? 'txtProxyRuleConflict' : 'txtDirectRuleConflict')
+    .replace('%RULE%', conflict.rule).replace('%RELATION%', relation);
+}
+
+function ruleManagementUrl(type, rule) {
+  return `options.html?ruleType=${encodeURIComponent(type)}&rule=${encodeURIComponent(rule)}#rules`;
+}
+
+function showRuleConflicts(domain) {
+  const box = $('#ruleConflictDetails');
+  const conflicts = findRuleConflicts(domain);
+  box.innerHTML = '';
+  box.hidden = !conflicts.length;
+  conflicts.slice(0, 5).forEach(conflict => {
+    const row = document.createElement('p');
+    const text = document.createElement('span'); text.textContent = describeRuleConflict(conflict);
+    const link = document.createElement('a');
+    link.href = ruleManagementUrl(conflict.source === 'whitelist' ? 'userWhitelist' : 'userRules', conflict.rule);
+    // Opening a separate settings tab preserves the rule the user is drafting.
+    link.target = '_blank'; link.rel = 'noopener'; link.textContent = i18n('btnViewCoveringRule');
+    row.appendChild(text); row.appendChild(link); box.appendChild(row);
+  });
+  if (conflicts.length > 5) {
+    const more = document.createElement('p'); more.textContent = i18n('txtMoreRuleConflicts').replace('%COUNT%', conflicts.length - 5); box.appendChild(more);
   }
-  return null;
+  return conflicts;
+}
+
+function checkConflict(domain) {
+  const conflicts = showRuleConflicts(domain);
+  return conflicts.length ? conflicts.slice(0, 5).map(describeRuleConflict).join('\n') + '\n' : null;
 }
 
 function renderRuleList() {
-  if (activeRuleEditor) return;
+  if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) return;
   const list = Array.isArray(allData[currentRuleType]) ? allData[currentRuleType].filter(rule => typeof rule === 'string') : [];
   const keyword = $('#ruleSearch').value.trim().toLowerCase();
-  const filtered = list.filter(domain => domain.includes(keyword)).reverse();
+  const annotationMap = new Map();
+  if (globalThis.ProxySwitchRuleAnnotations && allData.ruleAnnotations) {
+    try { for (const item of ProxySwitchRuleAnnotations.validate(allData.ruleAnnotations).entries) {
+      if (item.type === currentRuleType) annotationMap.set(item.rule, item);
+    } } catch (_) { /* Invalid optional labels cannot prevent managing rules. */ }
+  }
+  const annotation = domain => annotationMap.get(domain);
+  const groupFilter = $('#ruleGroupFilter');
+  if (groupFilter) {
+    const groups = [...new Set(list.map(domain => annotation(domain)?.group).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+    if (currentRuleGroup.startsWith('group:') && !groups.includes(currentRuleGroup.slice(6))) currentRuleGroup = '';
+    groupFilter.innerHTML = '';
+    for (const [value, label] of [['', i18n('ruleGroupAll')], ['none', i18n('ruleGroupNone')], ...groups.map(group => ['group:' + group, group])]) {
+      const option = document.createElement('option'); option.value = value; option.textContent = label; groupFilter.appendChild(option);
+    }
+    groupFilter.value = currentRuleGroup;
+  }
+  const filtered = list.filter(domain => {
+    const item = annotation(domain);
+    const matchesGroup = !currentRuleGroup || currentRuleGroup === 'none' && !item?.group ||
+      !!item?.group && currentRuleGroup === 'group:' + item.group;
+    return matchesGroup && [domain, item?.note, item?.group].filter(Boolean).some(value => value.toLowerCase().includes(keyword));
+  }).reverse();
+  if (highlightedRule) filtered.sort((left, right) => Number(right === highlightedRule) - Number(left === highlightedRule));
   $('#currentRuleCount').textContent = list.length;
   const container = $('#ruleListContainer');
   container.innerHTML = '';
   const fragment = document.createDocumentFragment();
   filtered.slice(0, MAX_DISPLAY_RULES).forEach(domain => {
     const row = document.createElement('div'); row.className = 'rule-item';
+    if (domain === highlightedRule) { row.className += ' rule-highlight'; row.setAttribute('aria-current', 'true'); }
     const text = document.createElement('span'); text.className = 'domain-text'; text.textContent = domain;
     const actions = document.createElement('div'); actions.className = 'rule-actions';
     const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'btn btn-ghost btn-sm btn-icon btn-edit';
@@ -884,7 +1066,9 @@ function renderRuleList() {
     setButtonIcon(remove, 'trash', i18n('btnClearList'));
     remove.onclick = () => deleteRule(domain);
     actions.appendChild(edit); actions.appendChild(remove);
-    row.appendChild(text); row.appendChild(actions); fragment.appendChild(row);
+    row.appendChild(text); row.appendChild(actions);
+    if (ruleAnnotationsUI) ruleAnnotationsUI.appendToRow(row, { type: currentRuleType, rule: domain });
+    fragment.appendChild(row);
   });
   if (filtered.length > MAX_DISPLAY_RULES) {
     const more = document.createElement('p'); more.className = 'rule-more';
@@ -905,7 +1089,7 @@ function normalizeEnteredRule(raw, type) {
 }
 
 function enableRuleEdit(row, oldDomain) {
-  if (activeRuleEditor) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
+  if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
   const type = currentRuleType;
   row.innerHTML = '';
   const input = document.createElement('input'); input.type = 'text'; input.className = 'rule-edit-input'; input.value = oldDomain;
@@ -918,7 +1102,12 @@ function enableRuleEdit(row, oldDomain) {
   cancel.setAttribute('aria-label', i18n('btnCancel')); cancel.title = i18n('btnCancel'); setButtonIcon(cancel, 'close', i18n('btnCancel'));
   const editor = { type, input, oldDomain };
   activeRuleEditor = editor;
-  const close = () => { if (activeRuleEditor !== editor) return; activeRuleEditor = null; renderRuleList(); };
+  showRuleConflicts(oldDomain);
+  input.addEventListener('input', () => {
+    try { showRuleConflicts(normalizeEnteredRule(input.value, type)); }
+    catch (_) { showRuleConflicts(''); }
+  });
+  const close = () => { if (activeRuleEditor !== editor) return; activeRuleEditor = null; showRuleConflicts(''); renderRuleList(); };
   const save = () => {
     let domain;
     try { domain = normalizeEnteredRule(input.value, type); }
@@ -932,9 +1121,21 @@ function enableRuleEdit(row, oldDomain) {
     if (index < 0) { showToast(i18n('msgConfigurationChanged'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
     list[index] = domain;
     const submittedInput = input.value;
-    writeConfiguration({ [type]: list }, () => {
+    const items = { [type]: list };
+    let oldAnnotation;
+    try { oldAnnotation = globalThis.ProxySwitchRuleAnnotations && ProxySwitchRuleAnnotations.get(allData.ruleAnnotations, type, editor.oldDomain); }
+    catch (_) { showToast(i18n('annInvalidStored'), { kind: 'warning', target: 'ruleOperationStatus' }); return; }
+    if (oldAnnotation && (oldAnnotation.note || oldAnnotation.group)) {
+      try { items.ruleAnnotations = ProxySwitchRuleAnnotations.rename(allData.ruleAnnotations, type, editor.oldDomain, domain); }
+      catch (_) { showToast(i18n('ruleAnnotationRenameConflict'), { kind: 'warning', target: 'ruleOperationStatus' }); return; }
+    }
+    writeConfiguration(items, () => {
       editor.oldDomain = domain;
       if (input.value === submittedInput) close();
+      else {
+        try { showRuleConflicts(normalizeEnteredRule(input.value, type)); }
+        catch (_) { showRuleConflicts(''); }
+      }
       showToast(i18n('msgRuleModified'), { target: 'ruleOperationStatus' });
     }, { statusId: 'ruleOperationStatus' });
   };
@@ -949,6 +1150,7 @@ function enableRuleEdit(row, oldDomain) {
 }
 
 function addRuleFromInput() {
+  if (ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) { showToast(i18n('msgDraftsUnsaved'), { kind: 'warning', target: 'ruleOperationStatus' }); return; }
   const input = $('#ruleAddInput');
   const raw = input.value;
   if (!raw.trim()) { showToast(i18n('msgEnterDomain'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
@@ -969,7 +1171,7 @@ function addRuleFromInput() {
 }
 
 function deleteRule(domain) {
-  if (activeRuleEditor) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
+  if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) { showToast(i18n('msgDraftsUnsaved'), { kind: 'error', target: 'ruleOperationStatus' }); return; }
   const type = currentRuleType;
   const previous = cloneConfigurationValue(allData[type] || []);
   const list = previous.filter(rule => rule !== domain);
@@ -981,9 +1183,96 @@ function deleteRule(domain) {
   }, { statusId: 'ruleOperationStatus' });
 }
 
+let gfwStagedUpdate = null;
+let gfwDownloadPending = false;
+let autoGfwPending = false;
+
+function renderAutoGfwSettings() {
+  renderField('autoGfwEnabled', allData.gfwAutoUpdate === true, true);
+  renderField('autoGfwInterval', String([6, 12, 24, 168].includes(allData.gfwUpdateIntervalHours) ? allData.gfwUpdateIntervalHours : 24));
+  const enabled = allData.gfwAutoUpdate === true;
+  const status = allData.gfwAutoUpdateStatus || {};
+  $('#autoGfwSummary').textContent = i18n(enabled ? 'autoGfwOn' : 'autoGfwOff');
+  const format = value => Number.isFinite(value) && value > 0 ? new Date(value).toLocaleString() : i18n('autoGfwNotYet');
+  $('#autoGfwLastCheck').textContent = format(status.checkedAt);
+  $('#autoGfwNextCheck').textContent = enabled ? format(status.nextCheckAt) : i18n('autoGfwOff');
+  const key = ({ checking: 'autoGfwChecking', updated: 'autoGfwUpdated', unchanged: 'autoGfwUnchanged', review_required: 'autoGfwReviewRequired', failed: 'autoGfwFailed', disabled: 'autoGfwDisabled' })[status.result];
+  $('#autoGfwStatus').textContent = i18n(key || (enabled ? 'autoGfwScheduled' : 'autoGfwDisabled'));
+  if (!autoGfwPending && !diagnosticReadOnlyMode && !controlLocks.has($('#autoGfwCheckBtn'))) $('#autoGfwCheckBtn').disabled = !enabled;
+}
+
+function initAutoGfwSettings() {
+  renderAutoGfwSettings();
+  bindDraft('autoGfwEnabled', 'gfwAutoUpdate', true);
+  const interval = $('#autoGfwInterval');
+  formDrafts.set('autoGfwInterval', { key: 'gfwUpdateIntervalHours', read: () => Number(interval.value), rendered: Number(interval.value) });
+  const busy = async operation => {
+    if (autoGfwPending || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
+    autoGfwPending = true;
+    const controls = lockControls([$('#autoGfwSaveBtn'), $('#autoGfwCheckBtn')]);
+    try { await operation(); }
+    finally { autoGfwPending = false; unlockControls(controls); renderAutoGfwSettings(); }
+  };
+  $('#autoGfwSaveBtn').onclick = () => busy(async () => {
+    const enabled = !!$('#autoGfwEnabled').checked;
+    const hours = Number(interval.value);
+    if (![6, 12, 24, 168].includes(hours)) return;
+    if (enabled) {
+      try {
+        const source = new URL(configurationBaseline.gfwlistUrl);
+        if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) throw new Error('invalid_source');
+      } catch (_) {
+        showToast(i18n('autoGfwSaveSourceFirst'), { kind: 'error', target: 'autoGfwOperationStatus' });
+        $('#gfwUrlInput').focus(); return;
+      }
+    }
+    const saved = await commitConfiguration({ gfwAutoUpdate: enabled, gfwUpdateIntervalHours: hours }, 'autoGfwOperationStatus', { expectedKeys: enabled ? ['gfwlistUrl'] : [] });
+    if (!saved) return;
+    setOperationStatus('autoGfwOperationStatus', i18n('autoGfwSavingSchedule'));
+    const result = await sendMessageWithTimeout({ type: 'GFW_AUTO_RESCHEDULE' }, 8000, 'GFW_AUTO_RESCHEDULE', { recordPerformance: false });
+    const confirmed = result && result.success && result.enabled === enabled && result.intervalHours === hours;
+    if (confirmed && result.status) allData.gfwAutoUpdateStatus = result.status;
+    setOperationStatus('autoGfwOperationStatus', i18n(confirmed ? (enabled ? 'autoGfwSaved' : 'autoGfwDisabledSaved') : 'autoGfwScheduleUnconfirmed'), confirmed ? 'success' : 'warning');
+  });
+  $('#autoGfwCheckBtn').onclick = () => busy(async () => {
+    if (allData.gfwAutoUpdate !== true) return;
+    if (isDraft('autoGfwEnabled') || isDraft('autoGfwInterval')) {
+      setOperationStatus('autoGfwOperationStatus', i18n('autoGfwSaveSettingsFirst'), 'warning'); return;
+    }
+    setOperationStatus('autoGfwOperationStatus', i18n('autoGfwChecking'));
+    const result = await sendMessageWithTimeout({ type: 'GFW_AUTO_CHECK' }, 30000, 'GFW_AUTO_CHECK', { recordPerformance: false });
+    if (result && result.status) allData.gfwAutoUpdateStatus = result.status;
+    if (!result || !result.success) setOperationStatus('autoGfwOperationStatus', i18n('autoGfwCheckUnconfirmed'), 'warning');
+    else setOperationStatus('autoGfwOperationStatus', '');
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || diagnosticReadOnlyMode || !allDataAvailable) return;
+    const keys = ['gfwAutoUpdateStatus', 'gfwAutoUpdate', 'gfwUpdateIntervalHours', 'gfwlistUrl', 'gfwDomains', 'ruleCount', 'lastUpdate', 'gfwPrevious'];
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(changes, key)) continue;
+      const value = changes[key].newValue;
+      if (value === undefined) delete allData[key];
+      else allData[key] = cloneConfigurationValue(value);
+      // Never rebase an in-flight or staged manual update, or an unsaved field.
+      const draft = [...formDrafts.values()].some(field => field.key === key && field.read() !== field.rendered);
+      if (key !== 'gfwAutoUpdateStatus' && !configurationWritePending && !gfwStagedUpdate && !gfwDownloadPending && !draft) {
+        if (value === undefined) delete configurationBaseline[key];
+        else configurationBaseline[key] = cloneConfigurationValue(value);
+      }
+    }
+    renderAutoGfwSettings();
+    updateGfwStatus(allData.ruleCount, allData.lastUpdate);
+    if (Object.prototype.hasOwnProperty.call(changes, 'gfwDomains') && $('#gfwPreviewArea').style.display !== 'none') {
+      $('#gfwContentBox').value = (allData.gfwDomains || []).join('\n');
+      $('#gfwContentBox').dataset.lastVer = allData.lastUpdate || '';
+    }
+  });
+}
+
 function initGfwModule() {
   $('#gfwUrlInput').value = allData.gfwlistUrl || DEFAULT_GFWLIST_URL;
   bindDraft('gfwUrlInput', 'gfwlistUrl');
+  initAutoGfwSettings();
   $('#saveGfwUrlBtn').onclick = async () => {
     if (await saveGfwSource()) showToast(i18n('msgSaved'), { target: 'gfwOperationStatus' });
   };
@@ -996,13 +1285,14 @@ function initGfwModule() {
     btn.onclick = () => {
       const url = btn.dataset.url;
       $('#gfwUrlInput').value = url;
-      setOperationStatus('gfwOperationStatus', i18n('txtGfwDraftHint'), 'warning');
+      setOperationStatus('gfwOperationStatus', i18n('subDraftHint'), 'warning');
     };
   });
 
   updateGfwStatus(allData.ruleCount, allData.lastUpdate);
 
   $('#updateGfwBtn').onclick = async () => {
+    if (gfwDownloadPending || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
     const targetUrl = $('#gfwUrlInput').value.trim();
     if (!targetUrl) {
       showToast(i18n('msgErrUrl'), { kind: 'error', target: 'gfwOperationStatus' });
@@ -1017,72 +1307,73 @@ function initGfwModule() {
       return;
     }
     
+    const downloadBaseline = ProxySwitchSubscriptions.capture(configurationBaseline);
     const btn = $('#updateGfwBtn');
     const originalBtnHtml = btn.innerHTML;
     btn.textContent = i18n("msgDownloading"); 
     btn.disabled = true;
+    gfwDownloadPending = true;
+    $('#restoreGfwBtn').disabled = true;
+    clearGfwPreview();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
 
     try {
-      if (!(await saveGfwSource(targetUrl))) return;
-      const downloadBaseline = cloneConfigurationValue(configurationBaseline);
-      const response = await fetch(targetUrl, { signal: controller.signal });
-      if (!response.ok) throw new Error(`Status: ${response.status}`);
-      const responseText = await response.text();
-      let decodedText = "";
-      try {
-        const cleanBase64 = responseText.replace(/\s/g, '');
-        decodedText = atob(cleanBase64);
-      } catch (e) {
-        decodedText = responseText;
-      }
-      
-      const lines = decodedText.split(/\r?\n/);
-      const validDomains = new Set();
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line || line.startsWith('!') || line.startsWith('[') || line.startsWith('@')) continue;
-        let cleanLine = line.replace(/^\|\|/, '').replace(/^\|/, '').replace(/^https?:\/\//, '').replace(/^\.+/, '');
-        const domainMatch = cleanLine.match(/^([a-zA-Z0-9\-\.\_\u4e00-\u9fa5]+)/);
-        if (domainMatch) {
-          const extractedDomain = domainMatch[1];
-          if (extractedDomain.includes('.') && !extractedDomain.includes('*')) validDomains.add(extractedDomain);
-        }
-      }
-      
-      const domainArray = ProxySwitchConfiguration.validateRules(Array.from(validDomains), { allowWildcards: false });
-      const updateTime = new Date().toLocaleString();
-      if (domainArray.length === 0) throw new Error("No domains parsed");
-
-      if (['gfwlistUrl', 'gfwDomains', 'ruleCount', 'lastUpdate'].some(key =>
-        JSON.stringify(configurationBaseline[key]) !== JSON.stringify(downloadBaseline[key]))) {
+      const response = await fetch(targetUrl, { signal: controller.signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+      if (!response.ok) { const error = new Error('http_failed'); error.code = 'http_failed'; error.status = response.status; throw error; }
+      const parsed = ProxySwitchSubscriptions.parse(await ProxySwitchSubscriptions.readResponse(response));
+      if (!ProxySwitchSubscriptions.same(downloadBaseline, configurationBaseline)) {
         showToast(i18n('msgConfigurationChanged'), { kind: 'error', target: 'gfwOperationStatus' });
         return;
       }
-
-      const committed = await commitConfiguration({
-        gfwDomains: domainArray,
-        ruleCount: domainArray.length,
-        lastUpdate: updateTime,
-        gfwlistUrl: targetUrl
-      }, 'gfwOperationStatus');
-      if (committed) {
-        updateGfwStatus(domainArray.length, updateTime);
-        showToast(i18n('msgUpdateSuccess').replace('%COUNT%', domainArray.length), { target: 'gfwOperationStatus' });
-        sendMessageWithTimeout({type: 'REFRESH_PROXY'}, 2000, 'REFRESH_PROXY').then(() => {});
-      }
-
+      gfwStagedUpdate = ProxySwitchSubscriptions.stage(configurationBaseline, { ...parsed, url: targetUrl });
+      renderGfwPreview();
+      setOperationStatus('gfwOperationStatus', i18n('subReady'));
     } catch(error) {
-      PSL.error('options', 'GFWList update failed', error.message);
-      const isNetworkError = error.message.includes('Failed to fetch') || error.message.includes('NetworkError') || error.message.includes('Status: 404') || error.message.includes('Status: 403');
-      const hint = isNetworkError ? '\n\n' + i18n("msgGfwNetworkHint") : '';
-      showToast(i18n('msgUpdateFail') + ': ' + (error.name === 'AbortError' ? i18n('msgTimeout') : error.message) + hint, { kind: 'error', target: 'gfwOperationStatus' });
+      const code = error.name === 'AbortError' ? 'timeout' : error.code || 'network_failed';
+      PSL.checkpoint('options', 'subscription_download', { result: 'failed', code });
+      const key = ({ too_large: 'subTooLarge', too_many_lines: 'subTooLarge', html_response: 'subHtmlResponse', invalid_encoding: 'subInvalidEncoding', empty_list: 'subEmpty', timeout: 'msgTimeout', http_failed: 'subHttpError' })[code] || 'msgGfwNetworkHint';
+      showToast(i18n('msgUpdateFail') + ': ' + i18n(key).replace('%STATUS%', error.status || ''), { kind: 'error', target: 'gfwOperationStatus' });
     } finally {
       clearTimeout(timer);
+      gfwDownloadPending = false;
       btn.innerHTML = originalBtnHtml;
       releaseControlBusy(btn);
+      releaseControlBusy($('#restoreGfwBtn'));
     }
+  };
+
+  $('#restoreGfwBtn').onclick = () => {
+    if (gfwDownloadPending || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
+    try {
+      const snapshot = ProxySwitchConfiguration.validateGfwPrevious(configurationBaseline.gfwPrevious);
+      if (!snapshot) return;
+      gfwStagedUpdate = ProxySwitchSubscriptions.stage(configurationBaseline,
+        { domains: snapshot.domains, url: snapshot.url, lastUpdate: snapshot.lastUpdate }, 'restore');
+      renderGfwPreview();
+      setOperationStatus('gfwOperationStatus', i18n('subReady'));
+    } catch (_) { showToast(i18n('subNoPrevious'), { kind: 'error', target: 'gfwOperationStatus' }); }
+  };
+  $('#cancelGfwPreviewBtn').onclick = () => { clearGfwPreview(); setOperationStatus('gfwOperationStatus', i18n('subCanceled')); };
+  $('#applyGfwPreviewBtn').onclick = async () => {
+    if (!gfwStagedUpdate || gfwDownloadPending || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
+    const preview = gfwStagedUpdate;
+    let items;
+    try { items = ProxySwitchSubscriptions.mutation(preview, configurationBaseline); }
+    catch (_) { showToast(i18n('msgConfigurationChanged'), { kind: 'error', target: 'gfwOperationStatus' }); return; }
+    const committed = await commitConfiguration(items, 'gfwOperationStatus', { expected: preview.expected });
+    if (!committed) return;
+    if (gfwStagedUpdate === preview) clearGfwPreview();
+    renderField('gfwUrlInput', items.gfwlistUrl);
+    updateGfwStatus(items.ruleCount, items.lastUpdate);
+    $('#gfwContentBox').dataset.lastVer = '';
+    if ($('#gfwPreviewArea').style.display !== 'none') {
+      $('#gfwContentBox').value = allData.gfwDomains.join('\n');
+      $('#gfwContentBox').dataset.lastVer = allData.lastUpdate;
+    }
+    showToast(i18n(preview.kind === 'restore' ? 'subRestored' : 'msgUpdateSuccess').replace('%COUNT%', items.ruleCount), { target: 'gfwOperationStatus' });
+    PSL.checkpoint('options', 'subscription_apply', { result: 'success', action: preview.kind, count: items.ruleCount });
+    sendMessageWithTimeout({ type: 'REFRESH_PROXY' }, 2000, 'REFRESH_PROXY').then(() => {});
   };
 
   const toggleBtn = $('#toggleGfwPreviewBtn');
@@ -1123,6 +1414,44 @@ async function saveGfwSource(value = $('#gfwUrlInput').value.trim()) {
 
 function updateGfwStatus(c, t) { 
     $('#gfwStatus').textContent = c ? i18n("statusCached").replace('%COUNT%', c).replace('%TIME%', t) : i18n("statusNotLoaded"); 
+    let previous = null;
+    try { previous = ProxySwitchConfiguration.validateGfwPrevious(allData.gfwPrevious); } catch (_) {}
+    $('#restoreGfwBtn').hidden = !previous;
+}
+
+function clearGfwPreview() {
+  gfwStagedUpdate = null;
+  $('#gfwUpdatePreview').hidden = true;
+}
+
+function renderGfwPreview() {
+  const preview = gfwStagedUpdate;
+  if (!preview) return;
+  const diff = preview.diff;
+  $('#gfwUpdatePreviewTitle').textContent = i18n(preview.kind === 'restore' ? 'subRestoreTitle' : 'subPreviewTitle');
+  $('#gfwUpdatePreviewSource').textContent = preview.url || i18n('subUnknownSource');
+  $('#gfwUpdateSummary').textContent = i18n('subSummary').replace('%BEFORE%', diff.before).replace('%AFTER%', diff.after)
+    .replace('%ADDED%', diff.added).replace('%REMOVED%', diff.removed).replace('%UNCHANGED%', diff.unchanged);
+  const stats = preview.stats;
+  $('#gfwUpdateCounts').hidden = !stats;
+  $('#gfwUpdateCounts').textContent = stats ? i18n('subCounts').replace('%ACCEPTED%', stats.accepted).replace('%IGNORED%', stats.ignored)
+    .replace('%DUPLICATES%', stats.duplicates).replace('%UNSUPPORTED%', stats.unsupported).replace('%INVALID%', stats.invalid) : '';
+  const warnings = [];
+  if (diff.largeDecrease) warnings.push(i18n('subLargeDecrease'));
+  if (stats && stats.unsupported) warnings.push(i18n('subDomainOnly'));
+  $('#gfwUpdateWarning').hidden = !warnings.length;
+  $('#gfwUpdateWarning').textContent = warnings.join(' ');
+  const examples = $('#gfwUpdateExamples'); examples.innerHTML = '';
+  for (const [key, values] of [['subAddedExamples', diff.addedExamples], ['subRemovedExamples', diff.removedExamples]]) {
+    if (!values.length) continue;
+    const row = document.createElement('p'); row.textContent = i18n(key).replace('%DOMAINS%', values.join(', ')); examples.appendChild(row);
+  }
+  const skipped = $('#gfwSkippedExamples'); skipped.innerHTML = '';
+  $('#gfwSkippedDetails').hidden = !preview.examples.length;
+  $('#gfwSkippedDetails').open = false;
+  preview.examples.forEach(example => { const row = document.createElement('li'); row.textContent = example.line; skipped.appendChild(row); });
+  $('#applyGfwPreviewBtn').textContent = i18n(preview.kind === 'restore' ? 'subApplyRestore' : 'subApply');
+  $('#gfwUpdatePreview').hidden = false;
 }
 
 function initSyncModule() {
@@ -1150,7 +1479,7 @@ function initSyncModule() {
     showToast(i18n('msgDownloadingBg'));
     const preview = await cloudRequest({ type: 'MANUAL_SYNC_PREVIEW' });
     if (!preview) return;
-    const labels = { userRules: 'selUserRules', userWhitelist: 'selUserWhitelist', serverList: 'menuServer', activeServerId: 'lblActiveServer', gfwlistUrl: 'lblGfwUrl' };
+    const labels = { userRules: 'selUserRules', userWhitelist: 'selUserWhitelist', serverList: 'menuServer', activeServerId: 'lblActiveServer', gfwlistUrl: 'lblGfwUrl', proxyFallbackDirect: 'lblProxyFallback', ruleAnnotations: 'ruleAnnotationBackupLabel' };
     const lines = (preview.summary && preview.summary.fields || []).map(field => {
       let line = i18n(labels[field.key] || 'lblConfigurationField');
       if (typeof field.count === 'number') line += ': ' + (typeof field.previousCount === 'number' ? field.previousCount + ' → ' : '') + field.count;

@@ -1,7 +1,7 @@
 // Optional cloud backup. All restores are validated, previewed and locally undoable.
 (function (root) {
   'use strict';
-  const CORE = ['userRules', 'userWhitelist', 'serverList', 'activeServerId', 'gfwlistUrl'];
+  const CORE = ['userRules', 'userWhitelist', 'serverList', 'activeServerId', 'gfwlistUrl', 'proxyFallbackDirect', 'ruleAnnotations'];
   const DIRTY = 'cloudSyncPending';
   const PREVIEW = 'cloudRestorePreview';
   const UNDO = 'cloudRestoreUndo';
@@ -131,7 +131,9 @@
       if (chrome.alarms) chrome.alarms.create(ALARM, { when: now() + 60000 });
     }
     async function changed(changes) {
-      const relevant = CORE.filter(key => changes[key]);
+      const relevant = CORE.filter(key => changes[key] && (key !== 'ruleAnnotations' ||
+        !same(configuration.validateRuleAnnotations(changes[key].oldValue || { version: 1, entries: [] }, { permanentOnly: true }),
+          configuration.validateRuleAnnotations(changes[key].newValue || { version: 1, entries: [] }, { permanentOnly: true }))));
       if (changes.autoSync && changes.autoSync.newValue) {
         const settings = await read([DIRTY]);
         if (settings[DIRTY]) scheduleAuto();
@@ -152,7 +154,9 @@
       const marker = config[DIRTY];
       const backup = { ...configuration.validateBackup({ backupVer: 5,
         userRules: config.userRules || [], userWhitelist: config.userWhitelist || [], serverList: config.serverList || [],
-        activeServerId: config.activeServerId || '', gfwlistUrl: config.gfwlistUrl || '' }),
+        activeServerId: config.activeServerId || '', gfwlistUrl: config.gfwlistUrl || '',
+        proxyFallbackDirect: config.proxyFallbackDirect !== false,
+        ruleAnnotations: configuration.exportPermanentAnnotations(config.ruleAnnotations, config) }),
         backupVer: 5, updatedAt: new Date(now()).toISOString() };
       await network(signal => uploadNetwork(config, backup, signal));
       const latest = await read([DIRTY]);
@@ -206,9 +210,13 @@
       if (!saved || saved.id !== previewId || saved.expiresAt <= now()) fail('preview_expired');
       if (signature(local) !== saved.localSignature) fail('restore_modified');
       const config = configuration.validateBackup({ ...saved.config, backupVer: 5 });
+      if (Object.prototype.hasOwnProperty.call(config, 'ruleAnnotations')) {
+        config.ruleAnnotations = configuration.mergePermanentAnnotations(local.ruleAnnotations, config.ruleAnnotations);
+      }
       const before = {};
       Object.keys(config).forEach(key => {
-        before[key] = local[key] === undefined ? (['userRules', 'userWhitelist', 'serverList'].includes(key) ? [] : '') : local[key];
+        before[key] = local[key] === undefined ? (key === 'ruleAnnotations' ? { version: 1, entries: [] } : key === 'proxyFallbackDirect' ? true :
+          ['userRules', 'userWhitelist', 'serverList'].includes(key) ? [] : '') : local[key];
       });
       const after = { ...local, ...config };
       const undo = { before, afterSignature: signature(after), createdAt: now() };
