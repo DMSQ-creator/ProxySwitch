@@ -25,7 +25,14 @@
     const stable = value => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item) ?
       Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
     const same = (a, b) => stable(a) === stable(b);
-    const signature = data => stable(CORE.map(key => [key, data[key] === undefined ? null : data[key]]));
+    // The local revision is a concurrency guard only. Never include a login
+    // in a signature, preview, undo snapshot or outbound backup. Keep legacy
+    // signatures valid on profiles that have never set proxy credentials.
+    const signature = data => {
+      const values = CORE.map(key => [key, data[key] === undefined ? null : data[key]]);
+      if (data.proxyAuthRevision !== undefined) values.push(['loginRevision', data.proxyAuthRevision]);
+      return stable(values);
+    };
     function matchesSignature(data, saved) {
       const current = signature(data);
       if (current === saved) return true;
@@ -180,7 +187,7 @@
       return serialize(() => upload(false, requested));
     }
     async function upload(automatic, requested) {
-      const config = await read(null);
+      const config = await read([...CORE, ...AUTO, ...ACCOUNT]);
       if (requested && !sameAccount(requested, config)) fail('config_changed');
       // Read the guard, preview, account and backup contents from one snapshot
       // inside the queue, not just when the timer fires.
@@ -249,13 +256,13 @@
       if (canAuto(data)) scheduleAuto();
     }
     async function preview() {
-      const local = await read(null);
+      const local = await read([...CORE, ...ACCOUNT, 'proxyAuthRevision']);
       const remote = await network(signal => downloadNetwork(local, signal));
       const previewId = uuid();
       // Leave the network outside the write queue. A destination change must
       // either invalidate this read or clear the committed preview, never race it.
       const summary = await mutateConfiguration(async () => {
-        const latest = await read([...CORE, ...ACCOUNT]);
+        const latest = await read([...CORE, ...ACCOUNT, 'proxyAuthRevision']);
         const config = validateRestore(remote, latest);
         const localSignature = signature(latest);
         if (!sameAccount(local, latest) || localSignature !== signature(local)) fail('restore_modified');
@@ -276,10 +283,14 @@
       if (!Object.hasOwn(values, 'gfwlistUrl') || local.gfwAppliedUrl !== undefined || !local.gfwDomains?.length) return {};
       return { gfwAppliedUrl: subscriptions.appliedUrl(local) };
     }
-    async function writeRestore(values, metadata) {
+    async function writeRestore(local, values, metadata) {
       const previous = lastRestore;
       lastRestore = values;
-      try { await write({ ...values, ...metadata, [DIRTY]: null }); }
+      try {
+        const auth = configuration.updateProxyCredentials(local, values.serverList);
+        if (metadata[UNDO]) metadata[UNDO].afterSignature = signature({ ...local, ...values, ...auth });
+        await write({ ...values, ...metadata, ...auth, [DIRTY]: null });
+      }
       catch (error) { lastRestore = previous; throw error; }
     }
     async function apply(previewId) {
@@ -296,10 +307,9 @@
         before[key] = local[key] === undefined ? (key === 'ruleAnnotations' ? { version: 1, entries: [] } : key === 'proxyFallbackDirect' ? true :
           ['userRules', 'userWhitelist', 'serverList'].includes(key) ? [] : '') : local[key];
       });
-      const after = { ...local, ...config };
-      const undo = { before, afterSignature: signature(after), createdAt: now() };
+      const undo = { before, createdAt: now() };
       const time = new Date(now()).toLocaleString();
-      await writeRestore(config, { ...pinLegacySource(local, config), [UNDO]: undo, [CHOICE]: false, [PREVIEW]: null, lastSyncTime: time });
+      await writeRestore(local, config, { ...pinLegacySource(local, config), [UNDO]: undo, [CHOICE]: false, [PREVIEW]: null, lastSyncTime: time });
       await remove([PREVIEW]).catch(report);
       let applyPending = false;
       try { await refresh(); } catch (_) { applyPending = true; }
@@ -311,7 +321,7 @@
       if (!saved || !saved.before) fail('undo_unavailable');
       if (!matchesSignature(local, saved.afterSignature)) fail('restore_modified');
       const before = Object.fromEntries(Object.entries(saved.before).filter(([key]) => CORE.includes(key)));
-      await writeRestore(before, { ...pinLegacySource(local, before), [UNDO]: null });
+      await writeRestore(local, before, { ...pinLegacySource(local, before), [UNDO]: null });
       await remove([UNDO]).catch(report);
       let applyPending = false;
       try { await refresh(); } catch (_) { applyPending = true; }

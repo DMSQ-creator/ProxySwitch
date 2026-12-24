@@ -263,7 +263,7 @@
     const hosts = Array.from(new Set(trial.hosts.map(hostname).filter(Boolean))).slice(0, 200);
     return hosts.length ? { hosts, direction: trial.direction, expiresAt: trial.expiresAt } : null;
   }
-  function buildPac(server, rules, trial, options = {}) {
+  function pacEndpoint(server, options = {}) {
     if (!server) return '';
     let host = String(server.host || '127.0.0.1').trim();
     if (/[^\x00-\x7f]/.test(host)) {
@@ -274,7 +274,11 @@
     if (!Number.isInteger(port) || port < 1 || port > 65535) port = 1080;
     const scheme = String(server.scheme || 'SOCKS5').toUpperCase();
     const protocol = scheme === 'HTTPS' ? 'HTTPS' : scheme === 'HTTP' ? 'PROXY' : scheme === 'SOCKS4' ? 'SOCKS' : 'SOCKS5';
-    const proxy = protocol + ' ' + host + ':' + port + (options.proxyFallbackDirect === false ? '' : '; DIRECT');
+    return protocol + ' ' + host + ':' + port + (options.proxyFallbackDirect === false ? '' : '; DIRECT');
+  }
+  function buildPac(server, rules, trial, options = {}) {
+    const proxy = pacEndpoint(server, options);
+    if (!proxy) return '';
     return [
       'var psRules = ' + JSON.stringify(rules) + ';',
       'var psTrial = ' + JSON.stringify(safeTrial(trial)) + ';',
@@ -283,7 +287,7 @@
       'function FindProxyForURL(url, host) { return evaluate(host, psRules, { trial: psTrial, now: Date.now() }).route === "proxy" ? Proxy : "DIRECT"; }',
     ].join('\n');
   }
-  const api = { normalizeRules, prepare, evaluate, explain, conflict, findConflicts, buildPac, hostname, localHost, activeTrial, safeTrial };
+  const api = { normalizeRules, prepare, evaluate, explain, conflict, findConflicts, buildPac, pacEndpoint, hostname, localHost, activeTrial, safeTrial };
   root.ProxySwitchRouting = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

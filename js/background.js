@@ -28,7 +28,7 @@ const ProxySwitchBootJournal = (() => {
     if (detail == null) return '';
     try {
       let text = typeof detail === 'string' ? detail : JSON.stringify(detail, (key, value) =>
-        /(?:password|pass|token|authorization|secret|cookie)/i.test(key) ? '***' : value
+        /(?:password|pass|token|authorization|secret|cookie|proxyAuth|proxyCredentials|authCredentials)/i.test(key) ? '***' : value
       );
       return redactDetailText(text);
     } catch (_) {
@@ -88,6 +88,12 @@ try {
   coreModulesReady = true;
 } catch (e) {
   console.error('[ProxySwitch] Failed to load core modules — extension may not work correctly', e);
+}
+
+try {
+  importScripts('proxy-auth.js');
+} catch (_) {
+  console.error('[ProxySwitch] Proxy authentication unavailable');
 }
 
 try {
@@ -161,6 +167,25 @@ let currentProxyControl = 'unknown';
 let currentProxyError = null;
 let configurationStore = null;
 let configurationResetting = false;
+
+// A matching challenge alone isn't authority: Chrome must actually be using
+// our selected proxy, not a system setting or another extension's proxy.
+function matchesAuthProxy(details, server, data) {
+  if (details.levelOfControl !== 'controlled_by_this_extension') return false;
+  const { host, port, scheme } = server;
+  if (details.value.mode === 'fixed_servers') {
+    return proxyValueMatches(details.value, { mode: 'fixed_servers',
+      rules: { singleProxy: { host, port, scheme: scheme.toLowerCase() } } });
+  }
+  const pac = data.pacScriptData;
+  const route = ProxySwitchRouting.pacEndpoint(server, data);
+  return typeof pac === 'string' && pac.includes('\nvar Proxy = ' + JSON.stringify(route) + ';\n') &&
+    proxyValueMatches(details.value, { mode: 'pac_script', pacScript: { data: pac, mandatory: data.proxyFallbackDirect === false } });
+}
+const proxyAuthService = coreModulesReady && typeof ProxySwitchProxyAuth !== 'undefined' && ProxySwitchProxyAuth.create({
+  chrome, matchesProxy: matchesAuthProxy, isResetting: () => configurationResetting,
+});
+if (proxyAuthService) proxyAuthService.attach();
 
 function getConfigurationStore() {
   if (!configurationStore) configurationStore = ProxySwitchConfigurationStore.create({ chrome, configuration: ProxySwitchConfiguration });
@@ -341,7 +366,11 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
       return;
     }
     try {
-      getConfigurationStore().save(m.items, m.expected).then(items => sendResponse({ success: true, items })).catch(error => {
+      const guard = m.proxyAuth && m.proxyAuth.clear !== true ? proxyAuthService?.saveGuard?.() : null;
+      if (m.proxyAuth && m.proxyAuth.clear !== true && !guard) {
+        sendResponse({ success: false, error: 'invalid_proxy_auth' }); return;
+      }
+      getConfigurationStore().save(m.items, m.expected, m.proxyAuth, guard).then(items => sendResponse({ success: true, items })).catch(error => {
         const code = error && error.code || 'storage_failed';
         PSL.warn('background', 'Configuration save rejected', { code, field: error && error.field });
         sendResponse({ success: false, error: code });

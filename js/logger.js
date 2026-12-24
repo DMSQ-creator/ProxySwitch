@@ -89,7 +89,7 @@ const PSL = (function () {
 
     try {
       return JSON.stringify(value, (key, nestedValue) => {
-        if (/(?:password|pass|token|authorization|secret|cookie)/i.test(key)) return '***';
+        if (/(?:password|pass|token|authorization|secret|cookie|proxyAuth|proxyCredentials|authCredentials)/i.test(key)) return '***';
         if (nestedValue instanceof Error) return nestedValue.stack || nestedValue.message;
         return nestedValue;
       });

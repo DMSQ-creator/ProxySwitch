@@ -774,3 +774,22 @@ test('direct-mode rule restores without a server do not report a spurious proxy 
   worker.state.mode = 'fixed_servers'; assert.equal((await verify()).success, false);
   assert.equal(worker.state.writes.length, 0);
 });
+
+test('proxy login requires the actual selected fixed server or exact generated PAC and fallback policy', () => {
+  const { context } = createWorker();
+  const routing = context.ProxySwitchRouting;
+  const server = { id: 'p', scheme: 'HTTPS', host: 'proxy.example', port: 443 };
+  const owned = value => ({ levelOfControl: 'controlled_by_this_extension', value });
+  const fixed = owned({ mode: 'fixed_servers', rules: { singleProxy: { scheme: 'https', host: server.host, port: 443 } } });
+  assert.equal(context.matchesAuthProxy(fixed, server, {}), true);
+  assert.equal(context.matchesAuthProxy(fixed, { ...server, scheme: 'HTTP' }, {}), false);
+  assert.equal(context.matchesAuthProxy({ ...fixed, levelOfControl: 'controlled_by_other_extensions' }, server, {}), false);
+  for (const proxyFallbackDirect of [true, false]) {
+    const data = { proxyFallbackDirect, pacScriptData: routing.buildPac(server, routing.prepare({}), null, { proxyFallbackDirect }) };
+    const details = owned({ mode: 'pac_script', pacScript: { data: data.pacScriptData, mandatory: !proxyFallbackDirect } });
+    assert.equal(context.matchesAuthProxy(details, server, data), true);
+    assert.equal(context.matchesAuthProxy(details, { ...server, port: 444 }, data), false);
+    assert.equal(context.matchesAuthProxy(details, server, { ...data, proxyFallbackDirect: !proxyFallbackDirect }), false);
+    assert.equal(context.matchesAuthProxy(details, server, { ...data, pacScriptData: data.pacScriptData + '\n' }), false);
+  }
+});

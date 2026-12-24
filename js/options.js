@@ -14,6 +14,8 @@ let allDataAvailable = true;
 let diagnosticReadOnlyMode = false;
 let editingServerId = null;
 let serverEditGeneration = 0;
+let proxyAuthPrompt = false;
+const serverInputs = ['editName', 'editScheme', 'editHost', 'editPort', 'editAuthUser', 'editAuthPassword'];
 let customMessages = null; // 用于存储强制加载的语言包
 let configurationWritePending = false;
 let cloudOperationPending = false;
@@ -160,6 +162,7 @@ function writeConfiguration(items, callback, options = {}) {
   // Compare those dependencies inside the same backend mutation lease.
   if (expectedKeys.has('userRules')) expectedKeys.add('userWhitelist');
   if (expectedKeys.has('userWhitelist')) expectedKeys.add('userRules');
+  if (expectedKeys.has('serverList')) expectedKeys.add('proxyAuthRevision');
   if (expectedKeys.has('activeServerId')) expectedKeys.add('serverList');
   if (expectedKeys.has('serverSetupPending')) { expectedKeys.add('serverList'); expectedKeys.add('activeServerId'); }
   const expected = Object.fromEntries([...expectedKeys].map(key => [key,
@@ -181,7 +184,7 @@ function writeConfiguration(items, callback, options = {}) {
     unlockControls(controls);
     if (error) {
       PSL.error('options', 'Configuration write failed', error.code || 'storage_failed');
-      showToast(i18n(error.code === 'config_changed' ? 'msgConfigurationChanged' : error.code === 'config_resetting' ? 'msgConfigurationBusy' : error.code === 'storage_timeout' ? 'msgStorageWriteTimeout' : 'msgStorageWriteFailed'), { kind: 'error', target: statusId });
+      showToast(i18n(error.code === 'invalid_proxy_auth' ? 'authDenied' : error.code === 'config_changed' ? 'msgConfigurationChanged' : error.code === 'config_resetting' ? 'msgConfigurationBusy' : error.code === 'storage_timeout' ? 'msgStorageWriteTimeout' : 'msgStorageWriteFailed'), { kind: 'error', target: statusId });
       // A timed-out write may still commit. Lock further writes until reload.
       if (error.code === 'storage_timeout') enterDiagnosticReadOnlyMode('write timeout');
       if (error.code === 'config_changed') offerConfigurationReload(statusId);
@@ -200,13 +203,24 @@ function writeConfiguration(items, callback, options = {}) {
     if (expectedKeys.has('cloudAccountRevision') && Number.isSafeInteger(committed.cloudAccountRevision)) {
       allData.cloudAccountRevision = configurationBaseline.cloudAccountRevision = committed.cloudAccountRevision;
     }
+    if (submitted.serverList && Number.isSafeInteger(committed.proxyAuthRevision)) {
+      allData.proxyAuthRevision = configurationBaseline.proxyAuthRevision = committed.proxyAuthRevision;
+      const change = options.proxyAuth;
+      const entries = (configurationBaseline.proxyCredentials || []).filter(entry => entry.id !== change?.id &&
+        allData.serverList.some(server => ProxySwitchConfiguration.credentialMatches(server, entry)));
+      if (change && !change.clear) {
+        const { id, scheme, host, port } = allData.serverList.find(server => server.id === change.id);
+        entries.push({ id, scheme, host, port, username: change.username });
+      }
+      allData.proxyCredentials = configurationBaseline.proxyCredentials = entries;
+    }
     acknowledgeDrafts(submitted);
     if (options.statusId) setOperationStatus(statusId, i18n('msgSaved'));
     if (callback) Promise.resolve().then(callback).catch(error => PSL.error('options', 'Configuration completion failed', error));
   };
   const timer = setTimeout(() => finish({ code: 'storage_timeout' }), 8000);
   try {
-    chrome.runtime.sendMessage({ type: 'SAVE_CONFIGURATION', items: submitted, expected }, result => {
+    chrome.runtime.sendMessage({ type: 'SAVE_CONFIGURATION', items: submitted, expected, ...(options.proxyAuth && { proxyAuth: options.proxyAuth }) }, result => {
       // A broken response channel cannot prove that a dispatched write failed.
       // Lock further edits rather than issuing another potentially racing write.
       if (chrome.runtime.lastError || !result) finish({ code: 'storage_timeout' });
@@ -475,13 +489,20 @@ async function loadAllData() {
       finished = true;
       clearTimeout(timer);
       const protectedKeys = new Set([...formDrafts.values()].filter(draft => draft.read() !== draft.rendered).map(draft => draft.key));
-      if ($('#serverForm')?.style.display === 'block') { protectedKeys.add('serverList'); protectedKeys.add('activeServerId'); }
+      if ($('#serverForm')?.style.display === 'block') {
+        for (const key of ['serverList', 'activeServerId', 'proxyAuthRevision', 'proxyCredentials']) protectedKeys.add(key);
+      }
       if (activeRuleEditor) protectedKeys.add(activeRuleEditor.type);
       if (ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) {
         ['ruleAnnotations', 'userRules', 'userWhitelist', 'tempRules'].forEach(key => protectedKeys.add(key));
       }
       const priorBaseline = configurationBaseline;
       allData = items || {};
+      // Never keep stored passwords in the form data, draft baselines or messages.
+      if (allData.proxyCredentials) {
+        allData.proxyCredentials = Array.isArray(allData.proxyCredentials) ? allData.proxyCredentials.filter(Boolean)
+          .map(({ id, scheme, host, port, username }) => ({ id, scheme, host, port, username })) : [];
+      }
       configurationBaseline = cloneConfigurationValue(allData);
       // A cloud restore may refresh committed values while another section has
       // a draft. Keep that draft's original expectation, never silently rebase it.
@@ -604,7 +625,9 @@ function initServerModule() {
     }
     writeConfiguration({ serverSetupPending: false }, renderServerList, { statusId: 'serverOperationStatus' });
   };
-  ['editName', 'editScheme', 'editHost', 'editPort'].forEach(id => $('#' + id).addEventListener('keydown', event => {
+  $('#editScheme').addEventListener('change', renderProxyAuthFields);
+  $('#editAuthEnabled').addEventListener('change', renderProxyAuthFields);
+  serverInputs.forEach(id => $('#' + id).addEventListener('keydown', event => {
     if (event.isComposing) return;
     if (event.key === 'Escape') { event.preventDefault(); closeServerEdit(); }
     else if (event.key === 'Enter') { event.preventDefault(); saveServer(); }
@@ -730,6 +753,10 @@ function renderServerList() {
     address.className = 'server-address';
     address.textContent = `${srv.scheme}://${srv.host}:${srv.port}`;
     select.appendChild(name); select.appendChild(address);
+    if (savedProxyAuth(srv)) {
+      const marker = document.createElement('span'); marker.className = 'server-auth';
+      marker.textContent = i18n('authSaved'); select.appendChild(marker);
+    }
     select.onclick = () => activateServer(srv.id);
     const actions = document.createElement('div');
     actions.className = 'server-actions';
@@ -767,6 +794,38 @@ function activateServer(id) {
   }, { statusId: 'serverOperationStatus' });
 }
 
+function savedProxyAuth(server) {
+  return configurationBaseline.proxyCredentials?.find(entry => ProxySwitchConfiguration.credentialMatches(server, entry));
+}
+
+function renderProxyAuthFields() {
+  const protocol = $('#editScheme').value;
+  const supported = protocol === 'HTTP' || protocol === 'HTTPS';
+  const enabled = supported && $('#editAuthEnabled').checked;
+  const saved = savedProxyAuth(configurationBaseline.serverList?.find(server => server.id === editingServerId));
+  $('#proxyAuthPanel').hidden = !supported;
+  $('#proxyAuthFields').hidden = !enabled;
+  $('#proxyAuthHttp').hidden = protocol !== 'HTTP';
+  $('#proxyAuthSocks').hidden = supported;
+  $('#proxyAuthKeep').hidden = !saved;
+  $('#proxyAuthClear').hidden = !saved || enabled;
+  if (!enabled) $('#editAuthPassword').value = '';
+}
+
+function requestProxyAuth() {
+  // Called directly from the Save gesture. Granting webRequest does not opt
+  // the user into diagnostics or continuous recording.
+  return new Promise(resolve => {
+    try {
+      const version = /(?:Chrome|Chromium)\/(\d+)/.exec(globalThis.navigator?.userAgent || '');
+      if (version && Number(version[1]) < 108) { resolve(false); return; }
+      chrome.permissions.request({ permissions: ['webRequest', 'webRequestAuthProvider'] }, granted => {
+        resolve(!chrome.runtime.lastError && granted === true);
+      });
+    } catch (_) { resolve(false); }
+  });
+}
+
 function openServerEdit(id) {
   serverEditGeneration++;
   editingServerId = id;
@@ -777,23 +836,32 @@ function openServerEdit(id) {
     $('#editName').value = srv.name;
     $('#editScheme').value = srv.scheme;
     $('#editHost').value = srv.host;
-    $('#editPort').value = srv.port;
+    $('#editPort').value = String(srv.port);
   } else {
     $('#editName').value = i18n("msgNewServer");
     $('#editScheme').value = "SOCKS5";
     $('#editHost').value = "127.0.0.1";
     $('#editPort').value = "1080";
   }
+  const saved = savedProxyAuth(configurationBaseline.serverList?.find(server => server.id === id));
+  $('#editAuthEnabled').checked = !!saved;
+  $('#editAuthUser').value = saved?.username || '';
+  $('#editAuthPassword').value = '';
+  renderProxyAuthFields();
   $('#editName').focus();
 }
 
 function closeServerEdit() {
+  $('#editAuthPassword').value = '';
+  $('#editAuthUser').value = '';
+  $('#editAuthEnabled').checked = false;
   serverEditGeneration++;
   $('#serverForm').style.display = 'none';
   $('#addServerBtn').style.display = 'inline-flex';
 }
 
-function saveServer() {
+async function saveServer() {
+  if (proxyAuthPrompt || configurationWritePending || diagnosticReadOnlyMode || !allDataAvailable) return;
   const name = $('#editName').value.trim() || "Unknown";
   const rawHost = $('#editHost').value.trim();
   
@@ -831,20 +899,43 @@ function saveServer() {
     list.push(newSrv);
   }
   
-  const submittedForm = ['editName', 'editScheme', 'editHost', 'editPort'].map(id => $('#' + id).value);
   const submittedGeneration = serverEditGeneration;
+  const submittedForm = serverInputs.map(id => $('#' + id).value);
+  const checked = $('#editAuthEnabled').checked;
+  const unchanged = () => checked === $('#editAuthEnabled').checked &&
+    submittedForm.every((value, index) => value === $('#' + serverInputs[index]).value);
+  const saved = savedProxyAuth(configurationBaseline.serverList?.find(server => server.id === newSrv.id));
+  let proxyAuth;
+  if (checked && ['HTTP', 'HTTPS'].includes(newSrv.scheme)) {
+    const username = $('#editAuthUser').value;
+    const password = $('#editAuthPassword').value;
+    const keep = !password && ProxySwitchConfiguration.credentialMatches(newSrv, saved) && username === saved.username;
+    if (!keep && !ProxySwitchConfiguration.validProxyLogin(username, password)) {
+      showToast(i18n('authInvalid'), { kind: 'error', target: 'serverOperationStatus' });
+      $(!username.trim() || username.includes(':') ? '#editAuthUser' : '#editAuthPassword').focus(); return;
+    }
+    if (!keep) proxyAuth = { id: newSrv.id, username, password };
+    proxyAuthPrompt = true;
+    const granted = await requestProxyAuth();
+    proxyAuthPrompt = false;
+    if (submittedGeneration !== serverEditGeneration) return;
+    if (!granted || !unchanged()) {
+      showToast(i18n(granted ? 'authChanged' : 'authDenied'), { kind: 'error', target: 'serverOperationStatus' }); return;
+    }
+  } else if (saved) proxyAuth = { id: newSrv.id, clear: true };
   const activeServerId = allData.activeServerId || list[0]?.id || '';
   const setupConfirmation = allData.serverSetupPending === true && newSrv.id === activeServerId ? { serverSetupPending: false } : {};
   writeConfiguration({ serverList: list, activeServerId, ...setupConfirmation }, () => {
     // Typing may continue during the round-trip. Do not close over a newer edit.
     if (serverEditGeneration === submittedGeneration) {
-      if (submittedForm.every((value, index) => value === $('#' + ['editName', 'editScheme', 'editHost', 'editPort'][index]).value)) closeServerEdit();
+      if (unchanged()) closeServerEdit();
       else editingServerId = newSrv.id;
     }
+    $('#proxyAuthRestart').hidden = !proxyAuth && !saved;
     renderServerList();
     if (newSrv.id === activeServerId) return confirmServerChange(activeServerId);
     showToast(i18n('msgSaved'), { target: 'serverOperationStatus' });
-  }, { statusId: 'serverOperationStatus' });
+  }, { statusId: 'serverOperationStatus', proxyAuth });
 }
 
 function deleteServer(id) {
@@ -854,6 +945,7 @@ function deleteServer(id) {
   const replacing = allData.activeServerId === id;
   const activeServerId = replacing ? list[0].id : allData.activeServerId;
   writeConfiguration({ serverList: list, activeServerId }, () => {
+    if (editingServerId === id) closeServerEdit();
     renderServerList();
     if (replacing) return confirmServerChange(activeServerId, true);
   }, { statusId: 'serverOperationStatus' });
@@ -965,7 +1057,8 @@ function readConfigurationSnapshot() {
     let done = false;
     const finish = value => { if (done) return; done = true; clearTimeout(timer); resolve(value); };
     const timer = setTimeout(() => { showToast(i18n('msgStorageReadOnlyMode'), { kind: 'error' }); finish(null); }, 1500);
-    try { chrome.storage.local.get(null, value => {
+    const fields = ['serverList', 'activeServerId', 'userRules', 'userWhitelist', 'tempRules', 'gfwDomains', 'diagnosticTrial'];
+    try { chrome.storage.local.get(fields, value => {
       if (chrome.runtime.lastError) { showToast(i18n('msgStorageReadOnlyMode'), { kind: 'error' }); finish(null); }
       else finish(value || {});
     }); } catch (_) { finish(null); }

@@ -30,6 +30,7 @@
         <header class="section-heading"><h2>__MSG_titleServer__</h2><button id="addServerBtn" class="btn btn-primary btn-sm"><span data-icon="plus" aria-hidden="true"></span>__MSG_btnAddServer__</button></header>
         <div id="serverSetupNotice" class="setup-notice" hidden><div><strong>__MSG_titleServerSetup__</strong><p id="serverSetupDescription" class="help-text"></p></div><div class="actions"><button id="editSetupServerBtn" class="btn btn-ghost btn-sm">__MSG_btnCheckServer__</button><button id="confirmServerSetupBtn" class="btn btn-primary btn-sm">__MSG_btnConfirmServer__</button></div></div>
         <p id="serverOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p>
+        <p id="proxyAuthRestart" class="help-text auth-note" role="status" hidden>__MSG_authRestart__</p>
         <div id="serverListContainer"></div>
         <div id="serverForm" class="card server-form" style="display:none">
           <h3>__MSG_editServerTitle__</h3>
@@ -39,6 +40,20 @@
             <div class="form-group"><label for="editHost">__MSG_lblHost__</label><input type="text" id="editHost" placeholder="__MSG_phHost__" spellcheck="false"></div>
             <div class="form-group"><label for="editPort">__MSG_lblPort__</label><input type="number" id="editPort" min="1" max="65535" step="1" placeholder="__MSG_phPort__"></div>
           </div>
+          <div class="proxy-auth" id="proxyAuthPanel" hidden>
+            <label class="auth-switch"><input type="checkbox" id="editAuthEnabled" aria-controls="proxyAuthFields"> <span>__MSG_authEnable__</span></label>
+            <div id="proxyAuthFields" hidden>
+              <p class="help-text" id="proxyAuthHelp">__MSG_authHelp__</p>
+              <p class="help-text auth-caution" id="proxyAuthHttp" hidden>__MSG_authHttp__</p>
+              <div class="form-grid">
+                <div class="form-group"><label for="editAuthUser">__MSG_authUsername__</label><input id="editAuthUser" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" aria-describedby="proxyAuthHelp"></div>
+                <div class="form-group"><label for="editAuthPassword">__MSG_authPassword__</label><input id="editAuthPassword" type="password" autocomplete="new-password" spellcheck="false" maxlength="2048" aria-describedby="proxyAuthHelp proxyAuthKeep"></div>
+              </div>
+              <p class="help-text" id="proxyAuthKeep" hidden>__MSG_authKeep__</p>
+            </div>
+          </div>
+          <p id="proxyAuthSocks" class="help-text auth-note" hidden>__MSG_authSocks__</p>
+          <p id="proxyAuthClear" class="help-text auth-note auth-caution" role="status" hidden>__MSG_authClear__</p>
           <div class="actions align-end"><button id="cancelServerItemBtn" class="btn btn-ghost">__MSG_btnCancel__</button><button id="saveServerItemBtn" class="btn btn-primary">__MSG_btnSave__</button></div>
         </div>
         <details class="card route-test"><summary>__MSG_btnTestLatency__</summary><p class="help-text">__MSG_txtRouteTestScope__</p><label for="latencyTestUrl">__MSG_lblTestTarget__</label><div class="input-action"><input type="url" id="latencyTestUrl" spellcheck="false" autocomplete="off" placeholder="https://www.gstatic.com/generate_204"><button id="testLatencyBtn" class="btn btn-ghost"><span data-icon="clock" aria-hidden="true"></span>__MSG_btnTestLatency__</button></div><p id="latencyContext" class="help-text" hidden></p><div id="latencyResult" class="operation-status" role="status" style="display:none"></div></details>

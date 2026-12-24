@@ -1,5 +1,19 @@
 # 更新说明 / Changelog
 
+## v7.17.0 — 2026-12-24
+
+### 中文
+
+- [讨论 #1](https://github.com/DMSQ-creator/ProxySwitch/discussions/1)：可在服务器配置中分别保存 HTTP/HTTPS 代理账号。Chrome 108+ 支持全局代理和自动分流下的 Basic、Digest 认证。默认关闭，不支持 SOCKS4/5 认证。
+- 新增 `webRequestAuthProvider`，沿用可选 `webRequest`。只响应本扩展控制的所选代理的 407 质询，不填写网站登录信息，不开启请求记录。相同请求认证失败后停止重试。
+- 账号和密码仅保存在本机，未加密，不进入 PAC、导出、云备份、恢复撤销或诊断报告。删除服务器或变更端点时清理旧凭据。HTTP 代理上的 Basic 认证不保密，建议使用可信的 HTTPS 代理。
+
+### English
+
+- [Discussion #1](https://github.com/DMSQ-creator/ProxySwitch/discussions/1): save separate usernames and passwords for HTTP/HTTPS proxies. Chrome 108+ supports Basic and Digest in Global and Auto modes. Off by default; SOCKS4/5 authentication is not supported.
+- Adds `webRequestAuthProvider` and reuses optional `webRequest`. Only answers 407 challenges from the selected proxy controlled by this extension, never website logins. Stops retries on the same request. Does not enable request recording.
+- Credentials are kept unencrypted on this device, outside PAC scripts, exports, cloud backups, restore undo and diagnostic reports. Deleting a server or changing its endpoint removes the old login. Prefer a trusted HTTPS proxy: Basic over HTTP is not confidential.
+
 ## v7.16.1 — 2026-12-24
 
 ### 中文

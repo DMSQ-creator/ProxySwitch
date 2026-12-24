@@ -106,8 +106,8 @@
       return clean;
     }
     function validateExpected(expected, items) {
-      // The account revision is a read-only dependency, never a UI-writable field.
-      if (!object(expected) || Object.keys(expected).some(key => key !== 'cloudAccountRevision' && !KEYS.includes(key)) ||
+      // Credential revisions are comparison keys, never UI-writable fields.
+      if (!object(expected) || Object.keys(expected).some(key => !['cloudAccountRevision', 'proxyAuthRevision'].includes(key) && !KEYS.includes(key)) ||
           Object.keys(items).some(key => !own(expected, key))) fail('invalid_configuration');
       const clean = {};
       for (const [key, descriptor] of Object.entries(expected)) {
@@ -118,10 +118,14 @@
       }
       return clean;
     }
-    function save(items, expected) {
+    function save(items, expected, proxyAuth, guard) {
       let clean; let baseline;
       try {
         clean = validate(items); baseline = validateExpected(expected, clean);
+        if (proxyAuth !== undefined) {
+          if (!clean.serverList || !own(baseline, 'proxyAuthRevision') || !object(proxyAuth)) fail('invalid_proxy_auth');
+          proxyAuth = clone(proxyAuth);
+        }
         // Enabling grants scheduled requests to the explicitly saved source.
         // Compare that source under the same mutation lease as the preference.
         if (clean.gfwAutoUpdate === true && !own(baseline, 'gfwlistUrl')) fail('invalid_configuration', 'gfwlistUrl');
@@ -130,6 +134,7 @@
       return run(async () => {
         const cloudChange = own(clean, 'autoSync') || CLOUD_ACCOUNT.some(key => own(clean, key));
         const fields = [...new Set([...Object.keys(baseline),
+          ...(clean.serverList ? ['proxyCredentials', 'proxyAuthRevision'] : []),
           ...(cloudChange ? ['autoSync', 'syncProvider', 'cloudAccountRevision'] : []),
           ...(own(clean, 'serverList') || own(clean, 'activeServerId') ? ['serverList', 'activeServerId'] : [])])];
         const current = await call('get', fields);
@@ -137,6 +142,10 @@
         for (const [key, descriptor] of Object.entries(baseline)) {
           if (own(current, key) !== descriptor.exists || descriptor.exists && !equal(current[key], descriptor.value)) fail('config_changed', key);
         }
+        // Legacy editors lack a revision. They are safe only on profiles
+        // that have never had a proxy login, not after a change or deletion.
+        if (clean.serverList && !own(baseline, 'proxyAuthRevision') &&
+            (own(current, 'proxyAuthRevision') || current.proxyCredentials?.length)) fail('config_changed', 'proxyAuthRevision');
         if (clean.gfwAutoUpdate === true) {
           let source;
           try { source = new URL(current.gfwlistUrl); } catch (_) { fail('invalid_configuration', 'gfwlistUrl'); }
@@ -171,8 +180,12 @@
         if (own(clean, 'gfwAppliedUrl') && own(clean, 'gfwDomains') && clean.gfwAppliedUrl !== clean.gfwlistUrl) {
           fail('invalid_configuration', 'gfwAppliedUrl');
         }
-        await call('set', { ...clean, ...internal });
-        return own(internal, 'cloudAccountRevision') ? { ...clean, cloudAccountRevision: internal.cloudAccountRevision } : clean;
+        const auth = configuration.updateProxyCredentials(current, clean.serverList, proxyAuth);
+        if (guard && !await guard()) fail('invalid_proxy_auth');
+        await call('set', { ...clean, ...internal, ...auth });
+        // Only return the revision to the editor, never echo stored credentials.
+        return { ...clean, ...(own(internal, 'cloudAccountRevision') && { cloudAccountRevision: internal.cloudAccountRevision }),
+          ...(own(auth, 'proxyAuthRevision') && { proxyAuthRevision: auth.proxyAuthRevision }) };
       });
     }
     return { run, save };

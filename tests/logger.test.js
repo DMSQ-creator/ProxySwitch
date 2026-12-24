@@ -694,3 +694,14 @@ test('worker boot journal write failures never replace the real startup failure'
   );
   assert.equal(writeAttempts, 2, 'both startup phases should still be attempted');
 });
+
+test('diagnostic logs redact entire proxy authentication objects, including usernames', async () => {
+  const credentials = { username: 'NEVER_EXPORT_USER', password: 'NEVER_EXPORT_SECRET' };
+  const backend = createFakeChrome({ proxyCredentials: [credentials] });
+  const { PSL } = createLoggerContext({ chrome: backend.chrome, page: false });
+  await PSL.error('test', 'fixture-auth-error', { proxyAuth: credentials, authCredentials: credentials, proxyCredentials: [credentials] });
+  const report = await PSL.getDiagnosticReport();
+  assert.match(report, /fixture-auth-error/);
+  assert.doesNotMatch(report, /NEVER_EXPORT/);
+  assert.doesNotMatch(JSON.stringify(backend.stats.setCalls), /NEVER_EXPORT/);
+});

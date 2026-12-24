@@ -64,6 +64,36 @@
     if (!Number.isInteger(server.port) || server.port < 1 || server.port > 65535) reject('invalid_server', 'port');
     return { id: server.id, name: server.name.trim(), scheme: server.scheme.toUpperCase(), host: normalizeHost(server.host), port: server.port };
   }
+  // Credentials are local-only. Never make them fields of a server, a PAC,
+  // a cloud payload, or a restore/undo snapshot. A reused ID is not enough.
+  function credentialMatches(server, entry) {
+    return !!server && !!entry && ['HTTP', 'HTTPS'].includes(server.scheme) &&
+      ['id', 'scheme', 'host', 'port'].every(key => server[key] === entry[key]);
+  }
+  function validProxyLogin(username, password) {
+    return typeof username === 'string' && !!username.trim() && username.length <= 512 &&
+      typeof password === 'string' && password.length > 0 && password.length <= 2048 &&
+      !/[:\u0000-\u001f\u007f]/.test(username) && !/[\u0000-\u001f\u007f]/.test(password);
+  }
+  function updateProxyCredentials(local, servers, change) {
+    if (!servers || (!change && !local.proxyCredentials?.length)) return {};
+    const previous = Array.isArray(local.proxyCredentials) ? local.proxyCredentials : [];
+    const byId = new Map(servers.map(server => [server.id, server]));
+    const kept = previous.filter(entry => entry && entry.id !== change?.id && credentialMatches(byId.get(entry.id), entry));
+    if (change !== undefined) {
+      const server = byId.get(change?.id);
+      if (!server || !change || typeof change !== 'object' || Array.isArray(change)) reject('invalid_proxy_auth');
+      if (change.clear === true) {
+        if (Object.keys(change).some(k => !['clear', 'id'].includes(k))) reject('invalid_proxy_auth');
+      } else {
+        const { id, scheme, host, port } = server;
+        if (!['HTTP', 'HTTPS'].includes(scheme) || !validProxyLogin(change.username, change.password) ||
+            Object.keys(change).some(k => !['id', 'username', 'password'].includes(k))) reject('invalid_proxy_auth');
+        kept.push({ id, scheme, host, port, username: change.username, password: change.password });
+      }
+    } else if (kept.length === previous.length) return {};
+    return { proxyCredentials: kept, proxyAuthRevision: (local.proxyAuthRevision || 0) + 1 };
+  }
   function validateRuleAnnotations(value, options = {}) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1 ||
         !Array.isArray(value.entries) || value.entries.length > ANNOTATION_LIMITS.entries) reject('invalid_annotations', 'ruleAnnotations');
@@ -166,7 +196,7 @@
       clears: field === 'ruleAnnotations' ? config[field].entries.length === 0 : Array.isArray(config[field]) && config[field].length === 0,
     })) };
   }
-  const api = { BACKUP_VERSION, BACKUP_FIELDS, ANNOTATION_LIMITS, validateBackup, validateRules, validateServer, summarizeBackup,
+  const api = { credentialMatches, validProxyLogin, updateProxyCredentials, BACKUP_VERSION, BACKUP_FIELDS, ANNOTATION_LIMITS, validateBackup, validateRules, validateServer, summarizeBackup,
     validateRuleAnnotations, exportPermanentAnnotations, mergePermanentAnnotations, validateGfwPrevious };
   root.ProxySwitchConfiguration = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

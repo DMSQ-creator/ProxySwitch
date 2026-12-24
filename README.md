@@ -122,7 +122,10 @@ ProxySwitch/
 
 1.  **配置服务器**：
     *   安装后，点击扩展图标或右键选择“选项”。
-    *   进入“服务器配置”，添加你的 SOCKS5 或 HTTP 代理服务器地址。
+    *   进入“服务器配置”，添加或编辑 HTTP、HTTPS、SOCKS4 或 SOCKS5 代理。
+    *   **代理账号（Chrome 108+）**：选择 HTTP 或 HTTPS 后，勾选“使用代理用户名和密码”，输入账号和密码，保存并按提示授权。支持全局代理与自动分流模式下的 Basic、Digest 认证，不代填网站登录。Chrome 不支持 SOCKS4/5 用户名密码认证。
+    *   **修改或删除**：原密码不回显。同一服务器、用户名和端点不变时，密码留空可保留。改用户名、协议、地址或端口需重新输入密码。取消勾选并保存可清除账号。首次授权后仍弹登录框，或更换、清除账号后仍使用旧账号时，请完全退出并重新打开 Chrome。
+    *   **安全提示**：只在专用输入框填写凭据，不要写进地址、备注或规则。账号和密码以明文保存在本机 `chrome.storage.local`，不进入 PAC、导出、云备份、恢复撤销或诊断报告。HTTP 代理上的 Basic 认证可能暴露密码，即使目标网页是 HTTPS。建议使用可信的 HTTPS 代理。
     *   首次安装提供 `SOCKS5 127.0.0.1:1080` 示例配置；请确认它与代理软件实际的协议和监听端口一致。确认配置不代表通过连通性测试；升级不会覆盖现有服务器。
     *   展开“测试当前线路”可填写 HTTPS 测试地址，查看测试时的浏览器模式、目标及结果。测试仅在点击后发起，不切换模式，也不会单独测量代理服务器延迟；无法读取响应状态时不会宣称 HTTP 成功。
     *   高级设置可选择自动模式的代理失败后是否允许直连。默认允许；关闭后只有命中代理的请求去掉直连后备项，不影响白名单、本地地址和默认直连。它不控制 Clash 内部分流，也不保证整个设备的线路或实际出口 IP。
@@ -230,16 +233,18 @@ ProxySwitch/
 | `storage` | 本地保存服务器、规则、界面偏好及诊断摘要 |
 | `tabs` | 获取当前页面域名、关联各标签页当前页面的记录，并在用户操作时刷新或返回原页面 |
 | `alarms` | 按用户开启的计划检查并更新已保存规则源，清理到期摘要、未确认请求、试用及恢复预览，结束兼容手动采集，并检查自动备份待上传状态 |
-| `webRequest`（可选） | 首次开启时申请；仅在明确开启自动记录后只读观察普通标签页当前页面的请求，也支持用户发起的兼容手动采集 |
-| HTTP/HTTPS/WS/WSS 主机访问 | HTTP/HTTPS 用于订阅、测试与备份；四种协议配合可选请求观察权限，在用户开启诊断后观察请求及实时连接握手 |
+| `webRequest`（可选） | 为用户配置的代理处理认证质询；诊断只在另行开启自动记录或主动发起手动采集后只读观察请求 |
+| `webRequestAuthProvider` | 配合可选 `webRequest` 回应所选代理的 407 质询，不对网站 401 提交凭据 |
+| HTTP/HTTPS/WS/WSS 主机访问 | HTTP/HTTPS 用于订阅、测试与备份；四种协议配合可选请求观察权限，在用户开启诊断后观察请求及实时连接握手，也支持处理代理认证质询 |
 
-页面请求自动记录默认关闭。开启后的域名及状态摘要属于浏览活动数据，仅为可见的分流诊断功能在本机短期处理，不上传开发者或云备份；不会自动新增规则。云备份由用户主动配置，使用可读 JSON，GitHub Token 和 WebDAV 认证凭据不会写入备份；备份没有额外加密。完整说明见[隐私政策](Privacy.md)。
+页面请求自动记录默认关闭。开启后的域名及状态摘要属于浏览活动数据，仅为可见的分流诊断功能在本机短期处理，不上传开发者或云备份；不会自动新增规则。云备份由用户主动配置，使用可读 JSON，代理账号密码、GitHub Token 和 WebDAV 认证凭据不会写入备份；备份没有额外加密。完整说明见[隐私政策](Privacy.md)。
 
 自动记录使用现有权限，不新增 `webRequestBlocking`、`debugger` 或 `history` 权限；最低浏览器版本仍为 Chrome 95。
 
 **Chrome 商店权限理由与披露：**
 
-* `webRequest`：用于用户明确开启的“页面请求”分流诊断，只读观察普通标签页的 HTTP/HTTPS 请求与 WS/WSS 握手，将域名、资源类型、计数、状态和错误汇总为短期本机记录，帮助用户发现第三方连接问题并自行添加代理或直连规则。不读取 Cookie、正文或实时消息，不拦截/修改请求，不上传观察记录。可随时关闭；已有权限并不会自动开启记录。
+* `webRequestAuthProvider` 与可选 `webRequest`：用户为服务器开启认证后，核对当前代理控制权、活动服务器、协议、主机与端口，仅对匹配代理的 407 质询提供凭据。同一请求重复质询时停止重试。该授权不会开启请求记录。
+* `webRequest` 的诊断用途：用于用户明确开启的“页面请求”分流诊断，只读观察普通标签页的 HTTP/HTTPS 请求与 WS/WSS 握手，将域名、资源类型、计数、状态和错误汇总为短期本机记录，帮助用户发现第三方连接问题并自行添加代理或直连规则。不读取 Cookie、正文或实时消息，不拦截/修改请求，不上传观察记录。可随时关闭；已有权限并不会自动开启记录。
 * `alarms`：用于在用户明确开启订阅自动更新后，按所选间隔检查已保存的 HTTP/HTTPS 规则源、失败后延迟重试及恢复错过的检查；同时清理到期的本机请求摘要和未确认状态、结束手动采集、到期诊断试用和恢复预览，并检查用户已开启的自动备份待上传状态。自动更新默认关闭，沿用已有 `alarms` 权限，不新增权限；定时任务不自行开启请求观察，也不持续保持后台运行。
 * 商店“隐私权规范”、功能介绍及隐私政策应一致披露上述本机浏览活动处理，不能因“不上传”而声明“不访问用户数据”。政策链接使用本仓库的 `Privacy.md`。此说明用于准备审核材料，不代表 Chrome 商店保证批准。
 
@@ -354,7 +359,10 @@ Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and mai
 
 1.  **Configure Server**:
     *   After installation, click the extension icon or right-click and select "Options".
-    *   Go to "Server Configuration" and add your SOCKS5 or HTTP proxy server.
+    *   Open **Server Configuration** to add or edit an HTTP, HTTPS, SOCKS4 or SOCKS5 proxy.
+    *   **Proxy login (Chrome 108+):** Choose HTTP or HTTPS, check **Use proxy username and password**, enter both fields, save and grant permission when prompted. Basic and Digest work in Global and Auto modes. This does not fill website logins. Chrome does not support SOCKS4/5 username and password authentication.
+    *   **Change or remove:** The saved password is not shown. Leave it blank to keep it for the same server, username and endpoint. Re-enter it after changing the username, protocol, host or port. Uncheck and save to remove the login. If Chrome still prompts after the first grant or uses a previous login after a change or removal, quit Chrome completely and reopen it.
+    *   **Security:** Use only the dedicated fields, not the address, label or rules. Credentials are stored unencrypted in `chrome.storage.local`, outside PAC scripts, exports, cloud backups, restore undo and diagnostic reports. Basic over an HTTP proxy can expose the password even when visiting HTTPS websites. Prefer a trusted HTTPS proxy.
     *   New installations include a sample `SOCKS5 127.0.0.1:1080` configuration. Confirm the protocol and port used by your proxy application. Confirming configuration is not a connectivity test; upgrades retain existing servers.
     *   Expand **Test Current Route** to choose an HTTPS target and see the browser mode, target, and outcome. Tests run only on click, never switch modes, and do not independently measure proxy-server latency. An unreadable response status is not presented as confirmed HTTP success.
     *   Advanced settings let you choose whether Auto mode may fall back to direct after a proxy failure. The default preserves existing behavior. Disabling fallback affects proxy-matched routes only; direct-list, local, and default-direct routes remain available. It does not control Clash's internal routing or guarantee a device-wide route or actual exit IP.
@@ -462,16 +470,18 @@ Cloud operation timings and outcomes are recorded by default, without enabling d
 | `storage` | Store servers, rules, UI preferences, and diagnostic summaries locally |
 | `tabs` | Read current hostnames, associate records with each tab's current page, and reload or return to the source page when requested |
 | `alarms` | Check and update saved sources on a user-enabled schedule, clean up expired summaries, unconfirmed requests, trials and restore previews, end legacy manual captures, and check pending automatic backups |
-| `webRequest` (optional) | Requested on first enable; read-only observation of normal tabs' current-page requests only after explicit consent to automatic recording, plus user-initiated legacy manual captures |
-| HTTP/HTTPS/WS/WSS host access | HTTP/HTTPS supports subscriptions, tests, and backups; all four schemes support request/handshake observation after the user enables diagnostics |
+| `webRequest` (optional) | Handles authentication challenges for configured proxies; read-only diagnostics require separate consent to recording or a user-initiated manual capture |
+| `webRequestAuthProvider` | Works with optional `webRequest` to answer the selected proxy’s 407 challenges, never website 401 logins |
+| HTTP/HTTPS/WS/WSS host access | HTTP/HTTPS supports subscriptions, tests, and backups; all four support proxy challenges and, with separate consent, request/handshake diagnostics |
 
-Automatic page request recording is off by default. Domain and status summaries processed after consent are browsing-activity data, used briefly on-device for the visible routing-diagnostics feature, not uploaded to the developer or cloud backup. No rules are added automatically. Cloud backup is user-configured readable JSON. GitHub tokens and WebDAV authentication credentials are excluded from backups; backups are not additionally encrypted. See the [privacy policy](Privacy.md) for details.
+Automatic page request recording is off by default. Domain and status summaries processed after consent are browsing-activity data, used briefly on-device for the visible routing-diagnostics feature, not uploaded to the developer or cloud backup. No rules are added automatically. Cloud backup is user-configured readable JSON. Proxy logins, GitHub tokens and WebDAV authentication credentials are excluded from backups; backups are not additionally encrypted. See the [privacy policy](Privacy.md) for details.
 
 Automatic recording uses existing permissions without adding `webRequestBlocking`, `debugger`, or `history`. The minimum supported browser remains Chrome 95.
 
 **Chrome Web Store permission justifications and disclosure:**
 
-* `webRequest`: Supports the user-enabled **Page requests** routing-diagnostics feature by observing HTTP/HTTPS requests and WS/WSS handshakes on normal tabs read-only. Destination domains, resource types, counts, statuses and errors become short-lived local summaries, helping users identify third-party connection issues and choose their own proxy/direct rules. Cookies, bodies and real-time messages are not read; requests are not intercepted or modified and observed records are not uploaded. Users can disable recording anytime. A prior permission grant does not enable it.
+* `webRequestAuthProvider` and optional `webRequest`: With a configured login, verify browser control, selected server, scheme, host and port before answering a matching proxy 407. Stop retries on another challenge for the same request. This does not enable recording.
+* Diagnostic use of `webRequest`: Supports the user-enabled **Page requests** routing-diagnostics feature by observing HTTP/HTTPS requests and WS/WSS handshakes on normal tabs read-only. Destination domains, resource types, counts, statuses and errors become short-lived local summaries, helping users identify third-party connection issues and choose their own proxy/direct rules. Cookies, bodies and real-time messages are not read; requests are not intercepted or modified and observed records are not uploaded. Users can disable recording anytime. A prior permission grant does not enable it.
 * `alarms`: After the user explicitly enables subscription auto-update, checks their saved HTTP/HTTPS source at the selected interval, schedules delayed retries, and recovers missed checks. It also cleans up expired local request summaries and unconfirmed states, ends legacy manual captures, expires diagnostic trials and restore previews, and checks pending uploads for user-enabled automatic backup. Subscription auto-update is off by default and uses the existing `alarms` permission without adding permissions. Alarms do not independently enable request observation or keep the background continuously running.
 * The Store's **Privacy practices**, feature description and privacy policy should consistently disclose this local processing of browsing activity. Local-only processing is not a basis for declaring that no user data is accessed. Use this repository's `Privacy.md` as the policy link. This text supports review preparation and does not guarantee Store approval.
 

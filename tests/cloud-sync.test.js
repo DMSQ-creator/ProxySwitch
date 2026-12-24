@@ -464,3 +464,47 @@ test('an old request cannot resolve a new choice after the account changes away 
   assert.equal(f.data.cloudSyncNeedsChoice, true); assert.equal(f.data.lastSyncTime, undefined);
   assert.equal(JSON.parse(writesToCloud(f)[0].options.body).cloudAccountRevision, undefined);
 });
+
+test('proxy credentials never enter manual or alarm-triggered backup, preview or undo; restoring a changed endpoint forgets its login', async t => {
+  const a = { ...server('a'), scheme: 'HTTP' }, b = { ...server('b'), scheme: 'HTTPS', port: 4443 };
+  const secret = item => ({ ...item, username: 'only-local-user', password: 'only-local-password' });
+  const f = fixture(t, { backupVer: 5, serverList: [{ ...a, host: 'new.example', ...{ password: 'injected' } }, b], activeServerId: 'a',
+    proxyCredentials: [{ ...secret(a), username: 'injected' }], proxyAuthRevision: 900 },
+  { autoSync: true, serverList: [a, b], activeServerId: 'a', proxyCredentials: [secret(a), secret(b)], proxyAuthRevision: 5 });
+  const forbidden = /only-local|injected|proxyCredentials|proxyAuthRevision|username|password/;
+  await f.service.ready; await f.service.upload();
+  await f.service.changed({ proxyCredentials: { newValue: f.data.proxyCredentials }, proxyAuthRevision: { newValue: 5 } });
+  assert.ok(!f.data.cloudSyncPending);
+  f.data.userRules = ['changed.example'];
+  await f.service.changed({ userRules: { newValue: f.data.userRules } });
+  const alarm = f.alarms.find(alarm => alarm.name === 'proxyswitch-cloud-sync'); assert.ok(alarm);
+  f.alarm(alarm.name); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writesToCloud(f).length, 2);
+  for (const call of writesToCloud(f)) assert.doesNotMatch(call.options.body, forbidden);
+  const preview = await f.service.preview();
+  assert.doesNotMatch(JSON.stringify([preview, f.data.cloudRestorePreview]), forbidden);
+  await f.service.apply(preview.previewId);
+  assert.doesNotMatch(JSON.stringify([f.data.cloudRestoreUndo, f.data.serverList]), forbidden);
+  assert.equal(f.data.proxyAuthRevision, 6); assert.deepEqual(f.data.proxyCredentials, [secret(b)]);
+  assert.equal(f.data.serverList[0].host, 'new.example');
+  await f.service.undo();
+  assert.deepEqual(f.data.serverList, [a, b]); assert.deepEqual(f.data.proxyCredentials, [secret(b)]);
+});
+
+test('a login changed after preview or after restore invalidates destructive cloud actions', async t => {
+  const local = { ...server('a'), scheme: 'HTTPS' };
+  const remote = { ...local, port: 8443 };
+  const f = fixture(t, { backupVer: 5, serverList: [remote], activeServerId: 'a' }, { serverList: [local], activeServerId: 'a' });
+  await f.service.ready;
+  const first = await f.service.preview();
+  const change = { id: 'a', username: 'local-only', password: 'private-fixture' };
+  Object.assign(f.data, configuration.updateProxyCredentials(f.data, f.data.serverList, change));
+  await assert.rejects(f.service.apply(first.previewId), { code: 'restore_modified' });
+  assert.equal(f.data.proxyCredentials[0].port, local.port);
+  const next = await f.service.preview(); await f.service.apply(next.previewId);
+  assert.deepEqual(f.data.proxyCredentials, []);
+  Object.assign(f.data, configuration.updateProxyCredentials(f.data, f.data.serverList, change));
+  await assert.rejects(f.service.undo(), { code: 'restore_modified' });
+  assert.equal(f.data.proxyCredentials[0].port, remote.port);
+  assert.doesNotMatch(JSON.stringify(f.data.cloudRestoreUndo), /local-only|private-fixture/);
+});

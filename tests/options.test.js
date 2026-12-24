@@ -1188,3 +1188,57 @@ test('manual uploads use the account revision acknowledged by the save, not a la
   await page.element('cloudUploadBtn').click(); await page.flush();
   assert.equal(page.calls.at(-1).accountRevision, 5);
 });
+
+function proxyEditor() {
+  const server = { id: 'fixture', name: 'Example', scheme: 'HTTPS', host: 'proxy.example', port: 443 };
+  const page = harness({ data: { serverList: [server], activeServerId: 'fixture', proxyAuthRevision: 3,
+    proxyCredentials: [{ ...server, username: 'original-user', password: 'never-refill-this' }] } });
+  return page;
+}
+
+test('proxy form keeps the old password out of drafts, messages and logs; a rename needs no new password', async () => {
+  const page = proxyEditor(); await page.run('loadAllData()');
+  page.run("initServerModule(); openServerEdit('fixture')");
+  assert.equal(page.element('editAuthUser').value, 'original-user');
+  assert.equal(page.element('editAuthPassword').value, '');
+  assert.equal(page.element('editAuthEnabled').checked, true);
+  assert.doesNotMatch(page.run('JSON.stringify([allData, configurationBaseline])'), /never-refill-this/);
+  page.context.chrome.permissions = { request: (p, cb) => cb(true) };
+  page.element('editName').value = 'Changed label'; await page.run('saveServer()'); await page.flush();
+  assert.equal(page.writes.length, 1);
+  assert.equal(page.calls[0].proxyAuth, undefined);
+  assert.deepEqual(page.calls[0].expected.proxyAuthRevision, { exists: true, value: 3 });
+  assert.doesNotMatch(JSON.stringify([page.calls, page.logs]), /never-refill-this|original-user/);
+});
+
+test('proxy login never saves after denial, cancelled prompts or edits while awaiting consent', async () => {
+  for (const action of ['deny', 'cancel', 'edit', 'throw']) {
+    const page = proxyEditor(); await page.run('loadAllData()');
+    page.run("initServerModule(); openServerEdit('fixture')");
+    let answer;
+    page.context.chrome.permissions = { request: (request, cb) => {
+      if (action === 'throw') throw new Error('not supported');
+      answer = cb;
+    } };
+    page.element('editAuthPassword').value = 'never-log-this'; const done = page.run('saveServer()');
+    if (action === 'cancel') page.run('closeServerEdit()');
+    if (action === 'edit') page.element('editAuthUser').value = 'newer-user';
+    if (answer) answer(action !== 'deny'); await done; await page.flush();
+    assert.equal(page.writes.length, 0); assert.equal(page.calls.length, 0);
+    assert.doesNotMatch(JSON.stringify(page.logs), /never-log-this/);
+    if (action === 'cancel') assert.equal(page.element('editAuthPassword').value, '');
+    else assert.equal(page.element('toast').textContent, action === 'edit' ? 'authChanged' : 'authDenied');
+  }
+});
+
+test('changing login identity requires a fresh password; disabling sign-in does not require new permission', async () => {
+  for (const [id, value] of [['editAuthUser', 'other'], ['editScheme', 'HTTP'], ['editPort', '8443'], ['editHost', 'other.example']]) {
+    const page = proxyEditor(); await page.run('loadAllData()');
+    page.run("initServerModule(); openServerEdit('fixture')");
+    page.element(id).value = value;
+    await page.run('saveServer()'); assert.equal(page.element('toast').textContent, 'authInvalid');
+    assert.equal(page.writes.length, 0);
+    page.element('editAuthEnabled').checked = false; await page.run('saveServer()'); await page.flush();
+    assert.deepEqual(page.calls[0].proxyAuth, { id: 'fixture', clear: true });
+  }
+});

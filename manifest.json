@@ -4,9 +4,9 @@
   "name": "__MSG_appName__",
   "description": "__MSG_appDesc__",
   "default_locale": "en",
-  "version": "7.16.1",
+  "version": "7.17.0",
   "permissions": [
-    "proxy", "storage", "tabs", "alarms"
+    "proxy", "storage", "tabs", "alarms", "webRequestAuthProvider"
   ],
   "optional_permissions": ["webRequest"],
   "host_permissions": [

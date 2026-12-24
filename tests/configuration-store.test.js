@@ -330,3 +330,72 @@ test('account revisions fence stale pages and retire only the previous destinati
   await assert.rejects(f.store.save({ davUser: 'C' }, stale), { code: 'config_changed' });
   await assert.rejects(f.store.save({ cloudAccountRevision: 1 }, f.expected(['cloudAccountRevision'])), { code: 'invalid_configuration' });
 });
+
+const authServer = { id: 'proxy-a', name: 'A', scheme: 'HTTPS', host: 'proxy.example', port: 8443 };
+const login = { id: authServer.id, username: 'fixture-username', password: '  fixture-password  ' };
+const authKeys = ['serverList', 'proxyAuthRevision'];
+
+test('proxy login and server are committed together with revision-only replies and stale editor protection', async () => {
+  const f = fixture({ serverList: [authServer], activeServerId: authServer.id });
+  const baseline = f.expected(authKeys);
+  const save = change => f.store.save({ serverList: [authServer] }, baseline, change);
+  const [first, second] = await Promise.allSettled([save(login), save({ ...login, password: 'new' })]);
+  assert.deepEqual(first.value, { serverList: [authServer], proxyAuthRevision: 1 });
+  assert.equal(second.reason.code, 'config_changed');
+  assert.equal(f.state.writes.length, 1);
+  assert.equal(f.state.writes[0].proxyCredentials[0].password, login.password);
+  assert.deepEqual(f.data.serverList, [authServer]);
+  assert.doesNotMatch(JSON.stringify(first), /fixture-/);
+  const renamed = { ...authServer, name: 'new name' };
+  await f.store.save({ serverList: [renamed] }, f.expected(authKeys));
+  assert.equal(f.data.proxyCredentials[0].password, login.password);
+  f.state.fail = 'set';
+  await assert.rejects(f.store.save({ serverList: [authServer] }, f.expected(authKeys), { id: login.id, clear: true }), { code: 'storage_failed' });
+  assert.equal(f.data.proxyAuthRevision, 1); assert.equal(f.data.proxyCredentials.length, 1);
+  f.state.fail = null;
+  await f.store.save({ serverList: [renamed] }, f.expected(authKeys), { id: login.id, clear: true });
+  assert.equal(f.data.proxyAuthRevision, 2); assert.deepEqual(f.data.proxyCredentials, []);
+});
+
+test('login binding never follows a changed endpoint, a deleted server or another server sharing the address', async () => {
+  for (const patch of [{ scheme: 'HTTP' }, { scheme: 'SOCKS5' }, { host: 'other.example' }, { port: 8444 }, null]) {
+    const other = { ...authServer, id: 'proxy-b' };
+    const serverList = [authServer, other];
+    const f = fixture({ serverList, activeServerId: other.id });
+    await f.store.save({ serverList }, f.expected(authKeys), login);
+    await f.store.save({ serverList }, f.expected(authKeys), { ...login, id: other.id, username: 'other-user' });
+    await f.store.save({ serverList: patch ? [{ ...authServer, ...patch }, other] : [other] }, f.expected(authKeys));
+    assert.deepEqual(f.data.proxyCredentials.map(item => item.username), ['other-user']);
+    assert.equal(f.data.proxyAuthRevision, 3);
+  }
+});
+
+test('invalid proxy credentials, stale revision-free updates and raw internal keys fail without a partial write', async () => {
+  const f = fixture({ serverList: [authServer], activeServerId: authServer.id });
+  const items = { serverList: [authServer] };
+  for (const patch of [{ id: 'missing' }, { username: '    ' }, { username: 'a:b' }, { username: 'u\n' }, { password: '' },
+    { password: 'pw\r' }, { password: 'x'.repeat(2049) }, { username: 'x'.repeat(513) }, { clear: true }, { host: 'evil.example' }]) {
+    await assert.rejects(f.store.save(items, f.expected(authKeys), { ...login, ...patch }), { code: 'invalid_proxy_auth' });
+  }
+  await assert.rejects(f.store.save(items, f.expected(['serverList']), login), { code: 'invalid_proxy_auth' });
+  await assert.rejects(f.store.save({ serverList: [{ ...authServer, scheme: 'SOCKS4' }] }, f.expected(authKeys), login), { code: 'invalid_proxy_auth' });
+  for (const key of ['proxyAuthRevision', 'proxyCredentials']) {
+    await assert.rejects(f.store.save({ [key]: 1 }, f.expected([key])), { code: 'invalid_configuration' });
+  }
+  assert.equal(f.state.writes.length, 0);
+});
+
+test('a legacy server edit cannot erase a newer login and an expired queued grant cannot write one', async () => {
+  const f = fixture({ serverList: [authServer], activeServerId: authServer.id });
+  const items = { serverList: [authServer] };
+  const legacy = f.expected(['serverList']);
+  await f.store.save(items, f.expected(authKeys), login);
+  await assert.rejects(f.store.save({ serverList: [{ ...authServer, host: 'new.example' }] }, legacy), { code: 'config_changed' });
+  let permitted = true, release;
+  const held = f.store.run(() => new Promise(resolve => { release = resolve; }));
+  await tick();
+  const saving = f.store.save(items, f.expected(authKeys), { ...login, password: 'new-password' }, () => permitted);
+  permitted = false; release(); await held;
+  await assert.rejects(saving, { code: 'invalid_proxy_auth' });
+  assert.equal(f.state.writes.length, 1); assert.equal(f.data.proxyCredentials[0].password, login.password);
+});
