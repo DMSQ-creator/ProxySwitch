@@ -324,6 +324,7 @@
   "msgDiscardDraftsConfirm": { "message": "Al recargar se perderán los borradores sin guardar. ¿Continuar?" },
   "msgLanguageSavedReload": { "message": "Idioma guardado. Guarda o cancela los otros borradores y recarga para aplicarlo." },
   "btnSaveBackupSettings": { "message": "Guardar ajustes" },
+  "txtCloudChoice": { "message": "La carga automática está en pausa. Descarga y confirma la restauración para usar la copia existente, o sube una vez la configuración local para reemplazarla." },
   "txtBackupDraftHint": { "message": "Los cambios se guardan al guardar ajustes o subir/restaurar. Guarda los ajustes antes de usar la copia automática." },
   "popPageLoadingState": { "message": "La página está cargando. Ya puedes configurar las reglas del sitio." },
   "popRouteExpectedDirect": { "message": "Regla: directo" },

@@ -4,7 +4,7 @@
   const configuration = root.ProxySwitchConfiguration || (typeof require === 'function' ? require('./configuration.js') : null);
   const MAX_BYTES = 4 * 1024 * 1024;
   const MAX_LINES = 200000;
-  const KEYS = ['gfwDomains', 'ruleCount', 'lastUpdate', 'gfwlistUrl', 'gfwPrevious'];
+  const KEYS = ['gfwDomains', 'ruleCount', 'lastUpdate', 'gfwlistUrl', 'gfwAppliedUrl', 'gfwPrevious'];
   const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
   const clone = value => JSON.parse(JSON.stringify(value));
   function fail(code) { const error = new Error(code); error.code = code; throw error; }
@@ -101,6 +101,17 @@
     return { kind, domains, url, lastUpdate: candidate.lastUpdate || '', stats: candidate.stats || null, examples: candidate.examples || [],
       expected: capture(data), diff: diff(data.gfwDomains || [], domains) };
   }
+  // Old releases had only the saved source. Pin that value before the first
+  // source-only edit; an explicitly unknown source must stay unknown.
+  function appliedUrl(data) {
+    const value = own(data, 'gfwAppliedUrl') ? data.gfwAppliedUrl : data.gfwlistUrl;
+    if (typeof value !== 'string' || value.length > 4096) return '';
+    try {
+      const url = new URL(value);
+      if (/^https?:$/.test(url.protocol) && !url.username && !url.password) return value;
+    } catch (_) {}
+    return '';
+  }
   function mutation(preview, data, now = Date.now()) {
     if (!same(preview.expected, data)) fail('config_changed');
     const domains = normalize(preview.domains);
@@ -108,14 +119,10 @@
     const before = normalize(data.gfwDomains || []);
     // Older versions could persist a partially typed source. Keep its valid
     // cache recoverable without turning that draft into a trusted URL.
-    let previousUrl = '';
-    try {
-      const url = new URL(data.gfwlistUrl);
-      if (/^https?:$/.test(url.protocol) && !url.username && !url.password && data.gfwlistUrl.length <= 4096) previousUrl = data.gfwlistUrl;
-    } catch (_) {}
+    const previousUrl = appliedUrl(data);
     return { gfwDomains: domains, ruleCount: domains.length,
       lastUpdate: preview.kind === 'restore' ? preview.lastUpdate : new Date(now).toLocaleString(),
-      gfwlistUrl: preview.url,
+      gfwlistUrl: preview.url, gfwAppliedUrl: preview.url,
       gfwPrevious: before.length ? { version: 1, domains: before, url: previousUrl,
         lastUpdate: typeof data.lastUpdate === 'string' ? data.lastUpdate.slice(0, 200) : '', createdAt: now } : null };
   }
@@ -142,7 +149,7 @@
     } catch (error) { try { await reader.cancel(); } catch (_) {} throw error; }
     finally { reader.releaseLock(); }
   }
-  const api = { MAX_BYTES, MAX_LINES, KEYS, parse, diff, capture, same, stage, mutation, readResponse };
+  const api = { MAX_BYTES, MAX_LINES, KEYS, parse, diff, capture, same, stage, appliedUrl, mutation, readResponse };
   root.ProxySwitchSubscriptions = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

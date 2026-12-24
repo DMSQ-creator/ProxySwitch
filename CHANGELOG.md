@@ -1,5 +1,23 @@
 # 更新说明 / Changelog
 
+## v7.16.1 — 2026-12-24
+
+### 中文
+
+- 云备份：新安装的默认配置不会排队上传。新开启自动上传或更换备份目标后，需先手动上传或确认恢复。恢复预览期间暂停自动上传，恢复与撤销清除旧待上传标记。更换备份目标会使旧预览及撤销记录失效，排队中的手动上传不会改投新账号。修复 Chrome 调整对象属性顺序后无法撤销的问题。
+- 恢复校验：拒绝引用不存在服务器或显式清空服务器列表的备份，不再默默改用列表首项。
+- 规则：手动添加、编辑含 `*`、`?` 的代理通配规则与 JSON 导入使用相同校验，避免被当作网址截断或转义。
+- 切换服务器：在自动和全局模式核对 Chrome 实际代理设置；保存成功但应用未确认时明确提示，不改变其他代理控制方的设置。
+- 订阅：分开记录已应用规则的来源和下一次下载地址。换源后恢复上一版时同时恢复对应来源。
+
+### English
+
+- Cloud backup: installation defaults no longer queue an upload. After enabling auto-upload or changing destinations, upload manually or confirm a restore first. Restore previews pause automatic uploads; restoring and undoing clear old pending work. Changing destinations invalidates old previews and undo records, and queued manual uploads cannot switch accounts. Reordered Chrome storage keys no longer invalidate undo.
+- Restore validation: reject dangling server selections and explicitly empty server lists instead of silently falling back to the first server.
+- Rules: manually entered and edited `*`/`?` proxy patterns use the same validation as JSON imports, avoiding URL truncation or escaping.
+- Server selection: check Chrome's actual Auto and Global proxy settings and distinguish saved preferences from unconfirmed application. Never take control from another proxy controller.
+- Subscriptions: keep the applied rule source separate from the next download address, and restore the matching source with the previous list.
+
 ## v7.16.0 — 2026-11-30
 
 ### 中文

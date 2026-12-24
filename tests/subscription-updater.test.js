@@ -460,3 +460,13 @@ test('the deadline also bounds a hung fetch or response body that ignores the ab
     assert.equal(f.state.refreshes, 0);
   }
 });
+
+
+test('automatic update from a different saved source keeps the old cache tied to its original URL', async t => {
+  const f = fixture(t, { gfwAppliedUrl: 'https://a.example/list', gfwlistUrl: 'https://b.example/list' });
+  await f.service.ready; await f.check();
+  assert.equal(f.data.gfwPrevious.url, 'https://a.example/list');
+  assert.equal(f.data.gfwAppliedUrl, 'https://b.example/list');
+  assert.equal(f.data.gfwAutoUpdateStatus.result, 'updated');
+  assert.ok(!JSON.stringify(f.data.gfwAutoUpdateStatus).includes('https:'));
+});

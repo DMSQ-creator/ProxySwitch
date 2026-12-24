@@ -1122,3 +1122,69 @@ test('typing during explicit backup save remains an unsaved draft after late ack
   assert.equal(page.element('davUser').value, 'second-user'); assert.equal(page.run("isDraft('davUser')"), true);
   assert.equal(page.run('configurationBaseline.davUser'), 'first-user');
 });
+
+
+test('manual glob entry agrees with JSON imports and does not proxy unrelated hosts', async () => {
+  for (const raw of ['*?.example.com', 'cdn*?.example.com', 'cdn?*.example.org', '*.例子.中国', '*.example.com']) {
+    const page = harness(); page.run('initRuleModule()');
+    page.element('ruleAddInput').value = raw; page.element('ruleAddBtn').click(); await page.flush();
+    assert.deepEqual(page.data.userRules, configuration.validateRules([raw]), raw);
+    const pac = routing.buildPac({ scheme: 'HTTP', host: '127.0.0.1', port: 8000 }, routing.prepare(page.data));
+    const sandbox = {}; vm.runInNewContext(pac, sandbox);
+    assert.equal(sandbox.FindProxyForURL('', 'cdn.other.test'), 'DIRECT');
+  }
+  const page = harness();
+  assert.equal(page.run("normalizeEnteredRule('https://site.example/a?q=1', 'userRules')"), 'site.example');
+  assert.throws(() => page.run("normalizeEnteredRule('cdn?*.example.com', 'userWhitelist')"), /invalid_rules/);
+  assert.throws(() => page.run("normalizeEnteredRule('cdn?*.example.com', 'tempRules')"), /invalid_rules/);
+});
+
+test('settings only report a server switch after confirmed proxy application', async () => {
+  const servers = ['a', 'b'].map(id => ({ id, name: id, scheme: 'HTTP', host: '127.0.0.1', port: 8000 }));
+  for (const [result, message] of [
+    [{ success: false, error: 'proxy_failed' }, 'popServerApplyPending'],
+    [{ success: true, mode: 'system' }, 'msgSaved'],
+    [{ success: true, mode: 'fixed_servers', levelOfControl: 'controlled_by_this_extension' }, 'msgSwitchServer'],
+  ]) {
+    const page = harness({ data: { serverList: servers, activeServerId: 'a' }, reply: () => result });
+    page.run("activateServer('b')"); await page.flush();
+    assert.equal(page.data.activeServerId, 'b');
+    assert.deepEqual(page.calls[1], { type: 'REFRESH_PROXY', verifyServer: true, serverId: 'b' });
+    assert.equal(page.element('serverOperationStatus').textContent, message);
+  }
+});
+
+test('saving B separately preserves the source of a legacy A cache across restore and a second swap', async () => {
+  const a = 'https://a.example/list', b = 'https://b.example/list';
+  const page = harness({ data: { gfwlistUrl: a, gfwDomains: ['a.example'], ruleCount: 1, lastUpdate: 'A', gfwAutoUpdate: true },
+    fetch: async () => ({ ok: true, text: async () => 'b.example' }) });
+  page.run('initGfwModule()'); page.element('gfwUrlInput').value = b;
+  await page.element('saveGfwUrlBtn').click(); await page.flush();
+  assert.equal(page.data.gfwAppliedUrl, a); assert.equal(page.data.gfwlistUrl, b);
+  for (const id of ['updateGfwBtn', 'applyGfwPreviewBtn', 'restoreGfwBtn']) { await page.element(id).click(); await page.flush(); }
+  assert.equal(page.element('gfwUpdatePreviewSource').textContent, a);
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.deepEqual(page.data.gfwDomains, ['a.example']); assert.equal(page.data.gfwlistUrl, a);
+  assert.equal(page.data.gfwAppliedUrl, a); assert.equal(page.data.gfwPrevious.url, b);
+  assert.equal(page.data.gfwAutoUpdate, true);
+  await page.element('restoreGfwBtn').click(); await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.equal(page.data.gfwlistUrl, b); assert.equal(page.data.gfwAppliedUrl, b);
+});
+
+test('an unresolved automatic upload direction is visible on reload and follows storage changes', () => {
+  const page = harness({ data: { autoSync: true, cloudSyncNeedsChoice: true } });
+  page.run('initSyncModule(); renderAll()');
+  assert.equal(page.element('cloudChoiceNotice').hidden, false);
+  page.run("refreshCloudMetadata({cloudSyncNeedsChoice:{newValue:false}},'local')");
+  assert.equal(page.element('cloudChoiceNotice').hidden, true);
+});
+
+test('manual uploads use the account revision acknowledged by the save, not a later storage event', async () => {
+  const page = harness({ data: { cloudAccountRevision: 4 }, canonicalize: items => ({ ...items, cloudAccountRevision: 5 }) });
+  page.run('initSyncModule()'); page.element('gitToken').value = 'fixture';
+  await page.element('saveSyncSettingsBtn').click(); await page.flush();
+  assert.deepEqual(page.calls[0].expected.cloudAccountRevision, { exists: true, value: 4 });
+  page.run("refreshCloudMetadata({cloudAccountRevision:{newValue:6},cloudSyncNeedsChoice:{newValue:true}}, 'local')");
+  await page.element('cloudUploadBtn').click(); await page.flush();
+  assert.equal(page.calls.at(-1).accountRevision, 5);
+});

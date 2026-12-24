@@ -684,7 +684,7 @@ async function reconcileLateConfiguration(reply, items, expected, modeVersion) {
   }
   const server = Object.prototype.hasOwnProperty.call(items, 'activeServerId');
   const removed = Object.keys(items).some(key => (whitelist || key !== 'userWhitelist') && Array.isArray(items[key]) && items[key].length < (expected[key].value || []).length);
-  const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', ...(!server ? { applyIfPac: true } : {}) }, 2500, 'REFRESH_PROXY');
+  const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', ...(server ? { verifyServer: true, serverId: items.activeServerId } : { applyIfPac: true }) }, 2500, 'REFRESH_PROXY');
   if (whitelist) {
     whitelistState.rules = (reply.items || items).userWhitelist;
     whitelistState.messageKey = result && result.success ? removed ? 'popWhitelistRemoved' : 'popWhitelistSaved' : 'popWhitelistApplyPending';
@@ -1034,9 +1034,8 @@ els.serverSelect.onchange = async () => {
     await popupStorageCall('set', { activeServerId: id });
     saved = true;
     configuredActiveServerId = id;
-    operationFeedback('popServerSaved');
-    const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY' }, 2500, 'REFRESH_PROXY');
-    if (!result || !result.success) operationFeedback('popServerApplyPending');
+    const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, serverId: id }, 8000, 'REFRESH_PROXY');
+    operationFeedback(result?.success ? 'popServerSaved' : 'popServerApplyPending');
   } catch (error) {
     if (!saved) {
       configuredActiveServerId = previousId;

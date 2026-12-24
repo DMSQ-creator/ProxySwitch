@@ -324,6 +324,7 @@
   "msgDiscardDraftsConfirm": { "message": "Reloading will discard unsaved drafts. Continue?" },
   "msgLanguageSavedReload": { "message": "Language saved. Save or cancel your other drafts, then refresh to apply it." },
   "btnSaveBackupSettings": { "message": "Save settings" },
+  "txtCloudChoice": { "message": "Auto-upload is paused. Download and confirm a restore to use an existing backup, or upload once to replace it with this device’s settings." },
   "txtBackupDraftHint": { "message": "Changes stay unsaved until you save settings or upload/restore. Save settings before using automatic backup." },
   "popPageLoadingState": { "message": "The page is loading. You can set site rules now." },
   "popRouteExpectedDirect": { "message": "Rule: direct" },

@@ -324,6 +324,7 @@
   "msgDiscardDraftsConfirm": { "message": "刷新页面会丢弃当前未保存的草稿，是否继续？" },
   "msgLanguageSavedReload": { "message": "语言已保存。请先保存或取消其他草稿，再刷新页面应用新语言。" },
   "btnSaveBackupSettings": { "message": "保存设置" },
+  "txtCloudChoice": { "message": "自动上传已暂停。已有备份请先下载并确认恢复；如要用本机配置覆盖云端，请手动上传一次。" },
   "txtBackupDraftHint": { "message": "编辑时不会自动保存。可保存设置，或在上传 / 恢复时一并保存；使用自动备份前请先保存设置。" },
   "popPageLoadingState": { "message": "页面仍在加载，可以先设置本站规则。" },
   "popRouteExpectedDirect": { "message": "规则直连" },

@@ -1,6 +1,6 @@
 # ProxySwitch 隐私政策
 
-**最后更新日期：** 2026 年 10 月 19 日
+**最后更新日期：** 2026 年 12 月 24 日
 
 **生效日期：** 2026 年 9 月 28 日
 
@@ -44,8 +44,8 @@ ProxySwitch（以下简称“本扩展”）是一款旨在帮助用户管理代
 
 自动模式的“代理失败后允许直连”策略属于代理配置，会随配置备份、恢复；本机的首次配置确认状态和线路测试地址不参加云备份。线路测试仅由您点击发起，访问界面确认的 HTTPS 目标；目标服务会接收到请求。测试请求不携带网页 Cookie，测试地址保存在本机，完整地址不写入故障报告。
 如果您选择使用“云同步”功能（GitHub Gist 或 WebDAV）：
-*   您可以手动上传或下载配置。自动同步默认关闭；开启自动同步并配置备份服务后，自定义代理规则、白名单、服务器列表、当前服务器选择或订阅地址的变化可能触发自动上传。待上传标记保存在本地，后台重新启动后可继续检查；关闭自动同步后不再执行排队的自动上传。
-*   恢复前先在本地保存有效期为 5 分钟的预览；到期后清理。确认恢复时，在本地保留一份恢复前的配置快照，用于撤销上次云恢复。该快照在下一次恢复时替换，成功撤销或重置扩展时删除。预览、撤销快照和待上传标记不参加云备份；普通浏览器会话临时规则也不参加云备份。
+*   您可以手动上传或下载配置。自动同步默认关闭；开启自动同步并配置备份服务后，自定义代理规则、白名单、服务器列表、当前服务器选择或订阅地址的变化可能触发自动上传。新开启自动上传或更换备份目标后，须先手动上传或确认恢复；恢复预览期间暂停自动上传。方向确认状态、已应用订阅的来源标记和待上传标记保存在本地，不进入备份；已保存的订阅地址仍可随配置备份。后台重新启动后可继续检查；关闭自动同步后不再执行排队的自动上传。
+*   恢复前先在本地保存有效期为 5 分钟的预览；到期后清理。确认恢复时，在本地保留一份恢复前的配置快照，用于撤销上次云恢复。该快照在下一次恢复时替换，成功撤销、更换备份目标或重置扩展时删除。预览、撤销快照和待上传标记不参加云备份；普通浏览器会话临时规则也不参加云备份。
 *   您的认证令牌（如 GitHub Token、WebDAV 密码）仅存储在您的本地设备上。
 *   这些凭据会**直接**发送给服务提供商（GitHub 或您的 WebDAV 服务器）以进行身份验证。
 *   服务器列表、规则等配置以**可读 JSON** 上传；同步凭据不会写入备份，但本扩展不会对备份文件进行额外加密或 Base64 编码。
@@ -82,7 +82,7 @@ ProxySwitch（以下简称“本扩展”）是一款旨在帮助用户管理代
 
 # Privacy Policy for ProxySwitch / ProxySwitch 隐私政策
 
-**Last Updated:** October 19, 2026
+**Last Updated:** December 24, 2026
 **Effective Date:** September 28, 2026
 
 
@@ -126,8 +126,8 @@ Information received from Chrome APIs is used only for the disclosed proxy confi
 
 The Auto-mode direct-fallback policy is part of proxy configuration and participates in backup and restore. First-use confirmation state and route-test targets stay local and are excluded from cloud backups. Route tests run only when you click, contacting the HTTPS target shown in the interface; that service receives the request. Tests omit webpage cookies. The target is stored locally and its full URL is not written to fault reports.
 If you choose to use the "Cloud Sync" feature (GitHub Gist or WebDAV):
-*   You can upload or download configuration manually. Automatic sync is off by default. Once enabled and configured, changes to custom proxy rules, the direct list, server lists, the active server selection or the subscription URL may trigger an automatic upload. Pending-upload markers are saved locally and checked again after worker restarts. Turning automatic sync off prevents queued automatic uploads from running.
-*   Before restoring, a local preview is kept for up to five minutes and cleaned up on expiry. A confirmed restore retains one local snapshot of the previous configuration to undo the last cloud restore. The next restore replaces it; successful undo or resetting the extension removes it. Previews, undo snapshots, pending-upload markers and ordinary browser-session temporary rules are excluded from cloud backups.
+*   You can upload or download configuration manually. Automatic sync is off by default. Once enabled and configured, changes to custom proxy rules, the direct list, server lists, the active server selection or the subscription URL may trigger an automatic upload. After enabling auto-upload or changing backup destinations, upload manually or confirm a restore first. Automatic uploads pause during restore previews. The direction-confirmation state, applied subscription source metadata and pending-upload markers stay local; the saved subscription URL can still be backed up. Pending uploads are checked again after worker restarts. Turning automatic sync off prevents queued automatic uploads from running.
+*   Before restoring, a local preview is kept for up to five minutes and cleaned up on expiry. A confirmed restore retains one local snapshot of the previous configuration to undo the last cloud restore. The next restore replaces it; undoing a restore, changing backup destinations or resetting the extension removes it. Previews, undo snapshots, pending-upload markers and ordinary browser-session temporary rules are excluded from cloud backups.
 *   Your authentication tokens (e.g., GitHub Token, WebDAV password) are stored locally on your device.
 *   These credentials are sent **directly** to the service provider (GitHub or your WebDAV server) to authenticate requests.
 *   Configuration such as server lists and rules is uploaded as **readable JSON**. Sync credentials are excluded from the backup, but the extension does not additionally encrypt or Base64-encode the backup file.

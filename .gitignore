@@ -1,4 +1,5 @@
 node_modules/
+/.openclaw/tmp/
 test-results/
 playwright-report/
 *.log

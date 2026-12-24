@@ -2,8 +2,9 @@
 (function (root) {
   'use strict';
   const RULE_KEYS = ['userRules', 'userWhitelist', 'tempRules', 'gfwDomains'];
-  const STRING_LIMITS = { activeServerId: 128, gfwlistUrl: 4096, gitToken: 4096,
+  const STRING_LIMITS = { activeServerId: 128, gfwlistUrl: 4096, gfwAppliedUrl: 4096, gitToken: 4096,
     davUrl: 4096, davUser: 1024, davPass: 4096, lastUpdate: 200, latencyTestUrl: 4096 };
+  const CLOUD_ACCOUNT = ['syncProvider', 'gitToken', 'davUrl', 'davUser', 'davPass'];
   const KEYS = Object.freeze([...RULE_KEYS, 'serverList', ...Object.keys(STRING_LIMITS),
     'autoSync', 'syncProvider', 'theme', 'appLanguage', 'ruleCount', 'proxyFallbackDirect', 'serverSetupPending', 'ruleAnnotations', 'gfwPrevious', 'gfwAutoUpdate', 'gfwUpdateIntervalHours']);
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -75,6 +76,11 @@
             clean[key] = url.href;
             continue;
           }
+          if (key === 'gfwAppliedUrl' && value) {
+            let source;
+            try { source = new URL(value); } catch (_) { fail('invalid_configuration', key); }
+            if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) fail('invalid_configuration', key);
+          }
           // A partially typed subscription URL may be saved locally; backup upload validates it strictly.
           clean[key] = value;
         } else if (key === 'autoSync' || key === 'proxyFallbackDirect' || key === 'gfwAutoUpdate') {
@@ -100,7 +106,8 @@
       return clean;
     }
     function validateExpected(expected, items) {
-      if (!object(expected) || Object.keys(expected).some(key => !KEYS.includes(key)) ||
+      // The account revision is a read-only dependency, never a UI-writable field.
+      if (!object(expected) || Object.keys(expected).some(key => key !== 'cloudAccountRevision' && !KEYS.includes(key)) ||
           Object.keys(items).some(key => !own(expected, key))) fail('invalid_configuration');
       const clean = {};
       for (const [key, descriptor] of Object.entries(expected)) {
@@ -121,7 +128,9 @@
       }
       catch (error) { return Promise.reject(error); }
       return run(async () => {
+        const cloudChange = own(clean, 'autoSync') || CLOUD_ACCOUNT.some(key => own(clean, key));
         const fields = [...new Set([...Object.keys(baseline),
+          ...(cloudChange ? ['autoSync', 'syncProvider', 'cloudAccountRevision'] : []),
           ...(own(clean, 'serverList') || own(clean, 'activeServerId') ? ['serverList', 'activeServerId'] : [])])];
         const current = await call('get', fields);
         if (!object(current)) fail('storage_failed');
@@ -139,8 +148,31 @@
           if (!Array.isArray(servers) || activeId && !servers.some(server => server && server.id === activeId)) fail('invalid_configuration', 'activeServerId');
         }
         if (own(clean, 'gfwDomains') && own(clean, 'ruleCount') && clean.gfwDomains.length !== clean.ruleCount) fail('invalid_configuration', 'ruleCount');
-        await call('set', clean);
-        return clean;
+        // Choosing a destination is not consent to overwrite its existing file.
+        // Arm the gate in the same write as the credentials, before any alarm can run.
+        const internal = {};
+        if (cloudChange) {
+          const provider = clean.syncProvider || current.syncProvider || 'github';
+          const identity = provider === 'webdav' ? ['davUrl', 'davUser', 'davPass'] : ['gitToken'];
+          const changed = provider !== (current.syncProvider || 'github') ||
+            identity.some(key => own(clean, key) && clean[key] !== current[key]);
+          if (changed) {
+            // A → B → A is a new decision even if all credentials match again.
+            internal.cloudAccountRevision = (current.cloudAccountRevision || 0) + 1;
+            internal.cloudRestoreUndo = null;
+            internal.lastSyncTime = null;
+          }
+          if (changed || clean.autoSync === true && current.autoSync !== true) {
+            internal.cloudSyncNeedsChoice = true;
+            internal.cloudSyncPending = null;
+            internal.cloudRestorePreview = null;
+          }
+        }
+        if (own(clean, 'gfwAppliedUrl') && own(clean, 'gfwDomains') && clean.gfwAppliedUrl !== clean.gfwlistUrl) {
+          fail('invalid_configuration', 'gfwAppliedUrl');
+        }
+        await call('set', { ...clean, ...internal });
+        return own(internal, 'cloudAccountRevision') ? { ...clean, cloudAccountRevision: internal.cloudAccountRevision } : clean;
       });
     }
     return { run, save };

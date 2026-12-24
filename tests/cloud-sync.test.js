@@ -29,7 +29,7 @@ function fixture(t, remote = { backupVer: 5, userRules: [], userWhitelist: [] },
     if (onFetch) await onFetch(url, options);
     return { ok: true, status: 200, headers: { get() { return null; } }, text: async () => JSON.stringify(remote) };
   };
-  const service = create({ chrome, configuration, fetch: fetcher, now: () => clock, uuid: () => 'id-' + (++id),
+  const service = create({ chrome, configuration, subscriptions: require('../js/subscriptions.js'), fetch: fetcher, now: () => clock, uuid: () => 'id-' + (++id),
     refresh: async () => { refreshes++; }, report() {}, networkTimeout: 30 });
   t.after(() => service.dispose());
   return { data, service, calls, alarms, advance: ms => { clock += ms; }, refreshes: () => refreshes,
@@ -238,4 +238,229 @@ test('temporary note-only edits stay local while permanent note edits schedule b
   await f.service.changed({ ruleAnnotations: { oldValue: onlyTemp, newValue: permanent } });
   assert.ok(f.data.cloudSyncPending);
   await assert.rejects(f.service.apply(preview.previewId), { code: 'restore_modified' });
+});
+
+const server = id => ({ id, name: id, scheme: 'SOCKS5', host: '127.0.0.1', port: 1080 });
+const writesToCloud = f => f.calls.filter(c => c.options.method === 'PUT');
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('installation stays clean and saved auto-sync settings require a choice before download or after cancellation', async t => {
+  const f = fixture(t, undefined, { autoSync: false, serverSetupPending: true,
+    serverList: [server('default')], activeServerId: 'default' });
+  await f.service.ready;
+  await f.service.changed({ serverList: { newValue: f.data.serverList }, activeServerId: { newValue: 'default' } });
+  assert.equal(f.data.cloudSyncPending, undefined);
+  // The settings store saves these together, before the user clicks Download.
+  Object.assign(f.data, { autoSync: true, cloudSyncNeedsChoice: true, cloudSyncPending: null });
+  await f.service.changed({ autoSync: { newValue: true }, cloudSyncNeedsChoice: { newValue: true } });
+  f.data.userRules.push('edited.example');
+  await f.service.changed({ userRules: { newValue: f.data.userRules } });
+  await f.service.flushAuto();
+  assert.equal(f.calls.length, 0);
+  const { previewId } = await f.service.preview();
+  f.failSet();
+  await assert.rejects(f.service.apply(previewId), { code: 'storage_failed' });
+  f.advance(5 * 60000);
+  f.alarm('proxyswitch-cloud-preview');
+  await settle();
+  assert.equal(f.data.cloudRestorePreview, undefined);
+  assert.equal(f.data.cloudSyncNeedsChoice, true);
+  await f.service.flushAuto();
+  assert.equal(f.alarms.some(a => a.name === 'proxyswitch-cloud-sync'), false);
+  assert.equal(writesToCloud(f).length, 0);
+  const next = await f.service.preview();
+  await f.service.apply(next.previewId);
+  assert.equal(f.data.cloudSyncNeedsChoice, false);
+  assert.equal(f.data.autoSync, true);
+  assert.equal(f.data.cloudSyncPending, null);
+  assert.equal(writesToCloud(f).length, 0);
+});
+
+test('legacy installation and protected account cannot retry on wake; only successful manual upload opts in', async t => {
+  for (const state of [{ serverSetupPending: true }, { cloudSyncNeedsChoice: true }]) {
+    const f = fixture(t, undefined, { ...state, autoSync: true, cloudSyncPending: { revision: 'old' } });
+    await f.service.ready;
+    assert.equal(f.alarms.length, 0);
+    f.data.serverSetupPending = false;
+    f.alarm('proxyswitch-cloud-sync');
+    await settle();
+    assert.equal(f.calls.length, 0);
+    f.onFetch(() => { throw new Error('offline'); });
+    await assert.rejects(f.service.upload(), /offline/);
+    assert.equal(f.data.cloudSyncNeedsChoice, true);
+    f.onFetch(null);
+    await f.service.flushAuto();
+    assert.equal(writesToCloud(f).length, 0);
+    await f.service.upload();
+    assert.equal(f.data.cloudSyncNeedsChoice, false);
+    assert.equal(writesToCloud(f).length, 1);
+    f.data.userRules = ['new.example'];
+    await f.service.changed({ userRules: { newValue: f.data.userRules } });
+    await f.service.flushAuto();
+    assert.equal(writesToCloud(f).length, 2);
+  }
+});
+
+test('queued auto-sync rechecks the choice and a previous account upload cannot clear it', async t => {
+  const f = fixture(t, undefined, { autoSync: true, cloudSyncPending: { revision: 'old' } });
+  await f.service.ready;
+  f.onRead((keys, value, callback) => {
+    if (keys && keys[0] === 'autoSync') f.data.cloudSyncNeedsChoice = true;
+    callback(value);
+  });
+  await f.service.flushAuto();
+  assert.equal(f.calls.length, 0);
+  f.onRead(null);
+  f.onFetch((_url, options) => {
+    if (options.method === 'PUT') Object.assign(f.data, { davUser: 'other', cloudSyncNeedsChoice: true, cloudSyncPending: null });
+  });
+  await f.service.upload();
+  assert.equal(f.data.cloudSyncNeedsChoice, true);
+});
+
+test('a pending edit cannot upload during preview, including on wake, and resumes on ordinary preview expiry', async t => {
+  const f = fixture(t, undefined, { autoSync: true, cloudSyncPending: { revision: 'edit' } });
+  await f.service.ready;
+  await f.service.preview();
+  await f.service.flushAuto();
+  assert.equal(writesToCloud(f).length, 0);
+  const wake = fixture(t, undefined, clone(f.data));
+  await wake.service.ready;
+  assert.deepEqual(wake.alarms.map(a => a.name), ['proxyswitch-cloud-preview']);
+  await wake.service.flushAuto();
+  assert.equal(wake.calls.length, 0);
+  wake.advance(5 * 60000);
+  wake.alarm('proxyswitch-cloud-preview');
+  await settle();
+  assert.ok(wake.alarms.some(a => a.name === 'proxyswitch-cloud-sync'));
+  await wake.service.flushAuto();
+  assert.equal(writesToCloud(wake).length, 1);
+});
+
+test('restore and undo atomically discard old uploads, tolerate late reordered events and still upload real edits', async t => {
+  const f = fixture(t, { backupVer: 5, serverList: [server('remote')] },
+    { autoSync: true, serverList: [server('local')], activeServerId: 'local', cloudSyncPending: { revision: 'old' } });
+  await f.service.ready;
+  const reorder = () => { f.data.serverList = f.data.serverList.map(s => Object.fromEntries(Object.entries(s).reverse())); };
+  const legacySignature = () => JSON.stringify(configuration.BACKUP_FIELDS.map(key => [key, f.data[key] ?? null]));
+  const events = [];
+  f.onWrite(items => {
+    if (!items.serverList) return;
+    assert.equal(items.cloudSyncPending, null);
+    assert.equal(Object.hasOwn(items, 'autoSync'), false);
+    reorder();
+    events.push(Object.fromEntries(Object.keys(items).map(key => [key, { newValue: f.data[key] }])));
+  });
+  const { previewId } = await f.service.preview();
+  f.data.cloudRestorePreview.localSignature = legacySignature();
+  reorder();
+  await f.service.apply(previewId);
+  assert.equal(f.data.activeServerId, 'remote');
+  await f.service.changed(events[0]);
+  await f.service.changed({ serverList: events[0].serverList });
+  await f.service.flushAuto();
+  assert.equal(f.data.cloudSyncPending, null);
+  f.data.cloudRestoreUndo.afterSignature = legacySignature();
+  reorder();
+  f.data.cloudSyncPending = { revision: 'before-undo' };
+  await f.service.undo();
+  assert.equal(f.data.activeServerId, 'local');
+  await f.service.changed(events[1]);
+  await f.service.changed({ serverList: events[1].serverList });
+  await f.service.flushAuto();
+  assert.equal(f.data.cloudSyncPending, null);
+  assert.equal(writesToCloud(f).length, 0);
+  f.data.serverList[0].port = 1081;
+  await f.service.changed({ serverList: { newValue: f.data.serverList } });
+  assert.ok(f.data.cloudSyncPending);
+  await f.service.flushAuto();
+  assert.equal(JSON.parse(writesToCloud(f)[0].options.body).serverList[0].port, 1081);
+});
+
+test('preview and apply reject missing active servers and explicit server removal, but allow a local target', async t => {
+  const initial = { serverList: [server('first'), server('second')], activeServerId: 'first' };
+  for (const config of [{ activeServerId: 'missing' }, { activeServerId: '' }, { serverList: [] }]) {
+    const invalid = fixture(t, { backupVer: 5, ...config }, initial);
+    await invalid.service.ready;
+    await assert.rejects(invalid.service.preview(), { code: 'invalid_backup' });
+    assert.equal(invalid.data.cloudRestorePreview, undefined);
+    const f = fixture(t, undefined, initial);
+    await f.service.ready;
+    const { previewId } = await f.service.preview();
+    f.data.cloudRestorePreview.config = config;
+    await assert.rejects(f.service.apply(previewId), { code: 'invalid_backup' });
+    assert.equal(f.data.activeServerId, 'first');
+    assert.deepEqual(f.data.serverList, initial.serverList);
+    assert.equal(f.refreshes(), 0);
+  }
+  const f = fixture(t, { backupVer: 5, activeServerId: 'second' }, initial);
+  await f.service.ready;
+  await f.service.apply((await f.service.preview()).previewId);
+  assert.equal(f.data.activeServerId, 'second');
+});
+
+test('cloud source changes cannot relabel a legacy local list or include its applied URL in uploads', async t => {
+  const source = 'https://a.example/list';
+  const f = fixture(t, { backupVer: 5, gfwlistUrl: 'https://b.example/list' },
+    { gfwDomains: ['a.example'], gfwlistUrl: source, serverList: [server('main')], activeServerId: 'main' });
+  await f.service.ready;
+  await f.service.apply((await f.service.preview()).previewId);
+  assert.equal(f.data.gfwAppliedUrl, source); assert.equal(f.data.gfwlistUrl, 'https://b.example/list');
+  await f.service.upload();
+  const body = JSON.parse(writesToCloud(f)[0].options.body);
+  assert.equal(body.gfwAppliedUrl, undefined); assert.equal(body.gfwlistUrl, f.data.gfwlistUrl);
+  await f.service.undo(); assert.equal(f.data.gfwlistUrl, source);
+});
+
+test('a real edit during first manual upload gets its own alarm after choosing the upload direction', async t => {
+  const f = fixture(t, undefined, { autoSync: true, cloudSyncNeedsChoice: true });
+  await f.service.ready;
+  f.onFetch(async (_url, options) => {
+    if (options.method !== 'PUT') return;
+    f.data.userRules = ['edited-during-put.example'];
+    await f.service.changed({ userRules: { newValue: f.data.userRules } });
+    assert.equal(f.alarms.length, 0);
+  });
+  await f.service.upload(); f.onFetch(null);
+  assert.ok(f.alarms.some(a => a.name === 'proxyswitch-cloud-sync'));
+  f.alarm('proxyswitch-cloud-sync'); await settle();
+  assert.deepEqual(writesToCloud(f).map(c => JSON.parse(c.options.body).userRules),
+    [['old.example'], ['edited-during-put.example']]);
+  assert.equal(f.data.cloudSyncPending, undefined);
+});
+
+test('a rules-only backup round-trips without clearing the destination server', async t => {
+  const source = fixture(t); await source.service.ready; await source.service.upload();
+  const payload = JSON.parse(writesToCloud(source)[0].options.body);
+  assert.equal(payload.serverList, undefined); assert.equal(payload.activeServerId, undefined);
+  const target = fixture(t, payload, { serverList: [server('local')], activeServerId: 'local', userRules: [] });
+  await target.service.ready; await target.service.apply((await target.service.preview()).previewId);
+  assert.deepEqual(target.data.userRules, ['old.example']); assert.equal(target.data.activeServerId, 'local');
+});
+
+test('manual upload queued behind a download cannot target a newly selected account', async t => {
+  const f = fixture(t, undefined, { cloudAccountRevision: 1 }); await f.service.ready;
+  let release;
+  f.onFetch((_url, options) => {
+    if (!options.method) return new Promise(resolve => { release = resolve; });
+  });
+  const preview = assert.rejects(f.service.preview(), { code: 'restore_modified' });
+  await settle(); assert.equal(typeof release, 'function');
+  const upload = assert.rejects(f.service.upload(1), { code: 'config_changed' });
+  await settle();
+  Object.assign(f.data, { davUser: 'changed', cloudAccountRevision: 2, cloudSyncNeedsChoice: true });
+  release(); await Promise.all([preview, upload]);
+  await assert.rejects(f.service.upload(1), { code: 'config_changed' });
+  assert.equal(f.calls.length, 1); assert.equal(f.data.cloudSyncNeedsChoice, true);
+});
+
+test('an old request cannot resolve a new choice after the account changes away and back', async t => {
+  const f = fixture(t, undefined, { autoSync: true, cloudSyncNeedsChoice: true, cloudAccountRevision: 1 });
+  await f.service.ready;
+  f.onFetch((_url, options) => {
+    if (options.method === 'PUT') Object.assign(f.data, { cloudAccountRevision: 3, cloudSyncNeedsChoice: true });
+  });
+  assert.equal(await f.service.upload(1), null);
+  assert.equal(f.data.cloudSyncNeedsChoice, true); assert.equal(f.data.lastSyncTime, undefined);
+  assert.equal(JSON.parse(writesToCloud(f)[0].options.body).cloudAccountRevision, undefined);
 });

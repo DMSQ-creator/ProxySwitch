@@ -151,6 +151,9 @@ function writeConfiguration(items, callback, options = {}) {
   // mutating allData arrays, which must never change the comparison baseline.
   const submitted = cloneConfigurationValue(items);
   const expectedKeys = new Set(Object.keys(submitted));
+  if (['autoSync', 'syncProvider', 'gitToken', 'davUrl', 'davUser', 'davPass'].some(key => expectedKeys.has(key))) {
+    expectedKeys.add('cloudAccountRevision');
+  }
   for (const key of options.expectedKeys || []) expectedKeys.add(key);
   for (const key of Object.keys(options.expected || {})) expectedKeys.add(key);
   // Conflict checks and server selection depend on values we do not write.
@@ -194,6 +197,9 @@ function writeConfiguration(items, callback, options = {}) {
       allData[key] = cloneConfigurationValue(value);
       configurationBaseline[key] = cloneConfigurationValue(value);
     });
+    if (expectedKeys.has('cloudAccountRevision') && Number.isSafeInteger(committed.cloudAccountRevision)) {
+      allData.cloudAccountRevision = configurationBaseline.cloudAccountRevision = committed.cloudAccountRevision;
+    }
     acknowledgeDrafts(submitted);
     if (options.statusId) setOperationStatus(statusId, i18n('msgSaved'));
     if (callback) Promise.resolve().then(callback).catch(error => PSL.error('options', 'Configuration completion failed', error));
@@ -534,6 +540,7 @@ function renderAll() {
   renderField('latencyTestUrl', allData.latencyTestUrl || LATENCY_TEST_URL);
   renderField('proxyFallbackDirect', String(allData.proxyFallbackDirect !== false));
   updateCloudUndoUI();
+  renderCloudChoice();
   switchSyncPanel();
 }
 
@@ -741,11 +748,22 @@ function renderServerList() {
   });
 }
 
+let serverFeedbackVersion = 0;
+async function confirmServerChange(id, selection = false) {
+  const version = ++serverFeedbackVersion;
+  const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, serverId: id }, 8000, 'REFRESH_PROXY', { recordPerformance: false });
+  if (version !== serverFeedbackVersion || allData.activeServerId !== id) return;
+  const applied = result?.success && result.levelOfControl === 'controlled_by_this_extension' && ['fixed_servers', 'pac_script'].includes(result.mode);
+  const inactive = result?.success && ['direct', 'system'].includes(result.mode);
+  showToast(i18n(applied && selection ? 'msgSwitchServer' : applied || inactive ? 'msgSaved' : 'popServerApplyPending'),
+    { kind: applied || inactive ? 'success' : 'warning', target: 'serverOperationStatus' });
+}
+
 function activateServer(id) {
   if (allData.activeServerId === id) return;
   writeConfiguration({ activeServerId: id }, () => {
     renderServerList();
-    showToast(i18n('msgSwitchServer'), { target: 'serverOperationStatus' });
+    return confirmServerChange(id, true);
   }, { statusId: 'serverOperationStatus' });
 }
 
@@ -824,8 +842,8 @@ function saveServer() {
       else editingServerId = newSrv.id;
     }
     renderServerList();
+    if (newSrv.id === activeServerId) return confirmServerChange(activeServerId);
     showToast(i18n('msgSaved'), { target: 'serverOperationStatus' });
-    sendMessageWithTimeout({type: 'REFRESH_PROXY'}, 2000, 'REFRESH_PROXY').then(() => {});
   }, { statusId: 'serverOperationStatus' });
 }
 
@@ -833,9 +851,11 @@ function deleteServer(id) {
   if (!confirm(i18n("msgConfirmDelServer"))) return;
   let list = allData.serverList.filter(s => s.id !== id);
   if (list.length === 0) return alert(i18n("msgKeepOne"));
-  const activeServerId = allData.activeServerId === id ? list[0].id : allData.activeServerId;
+  const replacing = allData.activeServerId === id;
+  const activeServerId = replacing ? list[0].id : allData.activeServerId;
   writeConfiguration({ serverList: list, activeServerId }, () => {
     renderServerList();
+    if (replacing) return confirmServerChange(activeServerId, true);
   }, { statusId: 'serverOperationStatus' });
 }
 
@@ -1083,8 +1103,16 @@ function renderRuleList() {
 
 function normalizeEnteredRule(raw, type) {
   let domain = raw.trim().toLowerCase();
-  try { domain = new URL(domain.includes('://') ? domain : 'http://' + domain).hostname; } catch (_) {}
-  domain = domain.replace(/^\.+|\.+$/g, '');
+  // In a glob, '?' is a character token, not the start of a URL query.
+  // Chromium may also percent-encode '*' in URL.hostname. Never URL-parse a glob.
+  const explicitUrl = domain.includes('://');
+  if (!explicitUrl && /[*?]/.test(domain)) {
+    return ProxySwitchConfiguration.validateRules([domain], { allowWildcards: type === 'userRules' })[0];
+  }
+  const parsed = new URL(explicitUrl ? domain : 'http://' + domain);
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+      /[*?]/.test(parsed.hostname)) throw new Error('invalid_rules');
+  domain = parsed.hostname.replace(/^\.+|\.+$/g, '');
   return ProxySwitchConfiguration.validateRules([domain], { allowWildcards: type === 'userRules' })[0];
 }
 
@@ -1247,7 +1275,7 @@ function initAutoGfwSettings() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || diagnosticReadOnlyMode || !allDataAvailable) return;
-    const keys = ['gfwAutoUpdateStatus', 'gfwAutoUpdate', 'gfwUpdateIntervalHours', 'gfwlistUrl', 'gfwDomains', 'ruleCount', 'lastUpdate', 'gfwPrevious'];
+    const keys = ['gfwAutoUpdateStatus', 'gfwAutoUpdate', 'gfwUpdateIntervalHours', ...ProxySwitchSubscriptions.KEYS];
     for (const key of keys) {
       if (!Object.prototype.hasOwnProperty.call(changes, key)) continue;
       const value = changes[key].newValue;
@@ -1409,7 +1437,12 @@ async function saveGfwSource(value = $('#gfwUrlInput').value.trim()) {
     $('#gfwUrlInput').focus(); return false;
   }
   if (configurationBaseline.gfwlistUrl === value) return true;
-  return commitConfiguration({ gfwlistUrl: value }, 'gfwOperationStatus');
+  const items = { gfwlistUrl: value };
+  // Pin a legacy cache's source before editing the next download target.
+  if (configurationBaseline.gfwDomains?.length && configurationBaseline.gfwAppliedUrl === undefined) {
+    items.gfwAppliedUrl = ProxySwitchSubscriptions.appliedUrl(configurationBaseline);
+  }
+  return commitConfiguration(items, 'gfwOperationStatus', { expectedKeys: ['gfwDomains', 'gfwAppliedUrl'] });
 }
 
 function updateGfwStatus(c, t) { 
@@ -1470,7 +1503,7 @@ function initSyncModule() {
   
   const upload = () => runCloudOperation(async () => {
     showToast(i18n('msgUploading'));
-    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD' });
+    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD', accountRevision: configurationBaseline.cloudAccountRevision || 0 });
     if (!result) return;
     if (result.time) updateSyncUI(result.time);
     showToast(i18n('msgUploadSuccess'), { target: 'cloudOperationStatus' });
@@ -1520,8 +1553,18 @@ function startCloudAction(action) {
   return action();
 }
 
+function renderCloudChoice() {
+  const notice = $('#cloudChoiceNotice');
+  if (notice) notice.hidden = !(allData.autoSync && allData.cloudSyncNeedsChoice);
+}
+
 function refreshCloudMetadata(changes, area) {
   if (area !== 'local') return;
+  if (changes.cloudSyncNeedsChoice || changes.autoSync) {
+    if (changes.cloudSyncNeedsChoice) allData.cloudSyncNeedsChoice = changes.cloudSyncNeedsChoice.newValue;
+    if (changes.autoSync) allData.autoSync = changes.autoSync.newValue;
+    renderCloudChoice();
+  }
   // Never reload business fields here: doing so would silently replace the
   // optimistic comparison baseline while the user is editing another section.
   if (Object.prototype.hasOwnProperty.call(changes, 'lastSyncTime')) {
@@ -1587,6 +1630,7 @@ async function cloudRequest(message) {
   }
   const code = result && (result.timeout ? 'timeout' : result.error) || 'internal_error';
   const keys = {
+    config_changed: 'msgConfigurationChanged',
     invalid_backup: 'msgInvalidBackup', unsupported_backup_version: 'msgUnsupportedBackupVersion',
     preview_expired: 'msgRestorePreviewExpired', restore_modified: 'msgRestorePreviewStale',
     undo_unavailable: 'msgRestoreUndoUnavailable', invalid_rules: 'msgInvalidRules', invalid_server: 'msgInvalidServer',

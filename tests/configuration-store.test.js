@@ -273,3 +273,60 @@ test('last-good subscription snapshots commit atomically with the list and rejec
   await assert.rejects(f.store.save({ gfwPrevious: null }, { gfwPrevious: { exists: false } }), { code: 'config_changed' });
   await assert.rejects(f.store.save({ gfwPrevious: { ...snapshot, domains: [] } }, f.expected(['gfwPrevious'])), { code: 'invalid_configuration' });
 });
+
+
+test('first auto-upload consent and a new destination fence old pending work atomically', async () => {
+  const f = fixture({ cloudSyncPending: { revision: 'old' }, cloudRestorePreview: { id: 'old' } });
+  await f.store.save({ autoSync: true }, f.expected(['autoSync']));
+  assert.deepEqual(f.state.writes, [{ autoSync: true, cloudSyncNeedsChoice: true, cloudSyncPending: null, cloudRestorePreview: null }]);
+  f.data.cloudSyncNeedsChoice = false;
+  await f.store.save({ autoSync: true }, f.expected(['autoSync']));
+  assert.equal(f.data.cloudSyncNeedsChoice, false);
+  await f.store.save({ gitToken: 'fixture' }, f.expected(['gitToken']));
+  assert.equal(f.data.cloudSyncNeedsChoice, true);
+  f.data.cloudSyncNeedsChoice = false;
+  await f.store.save({ davUrl: 'https://unused.example/' }, f.expected(['davUrl']));
+  assert.equal(f.data.cloudSyncNeedsChoice, false, 'inactive provider is not a destination change');
+  await f.store.save({ syncProvider: 'webdav' }, f.expected(['syncProvider']));
+  assert.equal(f.data.cloudSyncNeedsChoice, true);
+  await assert.rejects(f.store.save({ cloudSyncNeedsChoice: false }, f.expected(['cloudSyncNeedsChoice'])), { code: 'invalid_configuration' });
+});
+
+test('applied subscription source is local metadata and must not accept an unsafe URL', async () => {
+  const f = fixture();
+  for (const source of ['javascript:bad', 'https://user:pass@x.example/rules']) {
+    await assert.rejects(f.store.save({ gfwAppliedUrl: source }, f.expected(['gfwAppliedUrl'])), { code: 'invalid_configuration' });
+  }
+  const data = { backupVer: 5, gfwlistUrl: 'https://a.example/', gfwAppliedUrl: 'https://b.example/' };
+  assert.deepEqual(configuration.validateBackup(data), { gfwlistUrl: data.gfwlistUrl });
+});
+
+test('a new account cannot be raced by a delayed preview commit from the old account', async t => {
+  const f = fixture({ syncProvider: 'webdav', davUrl: 'https://backup.example/', davUser: 'old' });
+  const cloud = createCloud({ chrome: f.chrome, configuration, mutateConfiguration: f.store.run,
+    fetch: async () => ({ ok: true, text: async () => JSON.stringify({ backupVer: 5, userRules: ['remote.example'] }) }) });
+  t.after(() => cloud.dispose()); await cloud.ready;
+  f.state.hold = true;
+  const pending = cloud.preview(); await tick();
+  assert.equal(f.state.held.length, 1);
+  const save = f.store.save({ davUser: 'new' }, f.expected(['davUser'])); await tick();
+  assert.equal(f.data.davUser, 'old');
+  f.state.held.shift()(); const { previewId } = await pending; await save;
+  assert.equal(f.data.cloudRestorePreview, null); assert.equal(f.data.cloudSyncNeedsChoice, true);
+  await assert.rejects(cloud.apply(previewId), { code: 'preview_expired' });
+  assert.deepEqual(f.data.userRules, ['old.example']);
+});
+
+test('account revisions fence stale pages and retire only the previous destination’s undo record', async () => {
+  const f = fixture({ syncProvider: 'webdav', davUser: 'A', cloudRestoreUndo: { before: { userRules: [] } }, lastSyncTime: 'old' });
+  const stale = f.expected(['davUser', 'cloudAccountRevision']);
+  await f.store.save({ gitToken: 'unused' }, f.expected(['gitToken']));
+  assert.ok(f.data.cloudRestoreUndo); assert.equal(f.data.cloudAccountRevision, undefined);
+  const first = await f.store.save({ davUser: 'B' }, stale);
+  assert.equal(first.cloudAccountRevision, 1); assert.equal(f.data.cloudRestoreUndo, null);
+  assert.equal(f.data.lastSyncTime, null);
+  const second = await f.store.save({ davUser: 'A' }, f.expected(['davUser', 'cloudAccountRevision']));
+  assert.equal(second.cloudAccountRevision, 2); assert.equal(f.data.cloudSyncNeedsChoice, true);
+  await assert.rejects(f.store.save({ davUser: 'C' }, stale), { code: 'config_changed' });
+  await assert.rejects(f.store.save({ cloudAccountRevision: 1 }, f.expected(['cloudAccountRevision'])), { code: 'invalid_configuration' });
+});

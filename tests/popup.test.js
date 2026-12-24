@@ -1912,3 +1912,10 @@ test('leaving an unsupported page clears its failure styling before stalled rule
     assert.equal(popup.stats.saves.length, 0);
   });
 });
+
+
+test('popup explicitly verifies the selected server rather than requesting a read-only refresh', async () => {
+  const popup = await createPopup({ storage: { serverList: [{ id: 'one', name: 'First' }, { id: 'two', name: 'Second' }], activeServerId: 'one' } });
+  await popup.chooseServer('two');
+  assert.deepEqual(popup.stats.messages.at(-1), { type: 'REFRESH_PROXY', verifyServer: true, serverId: 'two' });
+});

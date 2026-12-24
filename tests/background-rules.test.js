@@ -735,3 +735,42 @@ test('fallback and local setup/test settings do not change global, direct or sys
     assert.equal(worker.state.writes.length, writes);
   }
 });
+
+
+for (const mode of ['fixed_servers', 'pac_script']) {
+  test(`server verification retries failed ${mode} maintenance without reporting false success`, async () => {
+    const w = createWorker({ mode }); await w.selectMode(mode);
+    const verify = () => w.request({ type: 'REFRESH_PROXY', verifyServer: true, serverId: 'main' });
+    w.data.serverList[0].port = 9090; w.state.fault = { operation: 'proxy.set' };
+    assert.equal((await w.maintenance()).success, false); assert.equal((await verify()).success, false);
+    assert.match(JSON.stringify(w.state.value), /10808/);
+    w.state.fault = null; assert.equal((await verify()).success, true);
+    assert.match(JSON.stringify(w.state.value), /9090/);
+    const writes = w.state.writes.length; assert.equal((await verify()).success, true);
+    assert.equal(w.state.writes.length, writes);
+    assert.equal((await w.request({ type: 'REFRESH_PROXY', verifyServer: true, serverId: 'stale' })).success, false);
+    w.state.control = 'controlled_by_other_extensions';
+    assert.equal((await verify()).success, false); assert.equal(w.state.writes.length, writes);
+  });
+}
+
+test('a successful proxy.set callback with a different Chrome endpoint is not confirmation', async () => {
+  const w = createWorker({ mode: 'fixed_servers' });
+  const settings = w.context.chrome.proxy.settings;
+  const original = settings.set;
+  settings.set = (details, callback) => original(details, () => {
+    w.state.value = { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'http', host: '127.0.0.1', port: 10808 } } };
+    callback();
+  });
+  assert.equal((await w.selectMode('fixed_servers')).error, 'proxy_failed');
+  assert.equal((await w.request({ type: 'REFRESH_PROXY', verifyServer: true, serverId: 'main' })).success, false);
+});
+
+test('direct-mode rule restores without a server do not report a spurious proxy failure', async () => {
+  const worker = createWorker({ mode: 'direct', noServer: true });
+  const verify = serverId => worker.request({ type: 'REFRESH_PROXY', verifyServer: true, serverId });
+  assert.equal((await verify()).success, true);
+  assert.equal((await verify('missing')).success, false);
+  worker.state.mode = 'fixed_servers'; assert.equal((await verify()).success, false);
+  assert.equal(worker.state.writes.length, 0);
+});

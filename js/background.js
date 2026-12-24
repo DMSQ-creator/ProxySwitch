@@ -406,7 +406,7 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
       PSL.perf('background', 'REFRESH_PROXY total', t0, null, 300);
       sendResponse(error ? { success: false, error: error.message || String(error) } :
         { success: true, ...status, proxyFallbackDirect: cachedProxyFallbackDirect });
-    }, m.applyIfPac === true);
+    }, m.applyIfPac === true, m.verifyServer === true ? { id: m.serverId } : null);
     return true;
   } else if (m.type === 'ENSURE_PAC') {
     const t0 = Date.now();
@@ -418,8 +418,8 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
   } else if (m.type === 'UPDATE_ICON') {
     updateIconForActiveTab();
   } else if (m.type === 'MANUAL_SYNC_UPLOAD') {
-    performCloudUpload()
-      .then(t => sendResponse({success:true, time:t}))
+    performCloudUpload(m.accountRevision)
+      .then(t => sendResponse(t ? { success: true, time: t } : { success: false, error: 'config_changed' }))
       .catch(e => {
         const code = e && e.code || 'cloud_failed';
         PSL.error('background', 'Manual sync upload failed', code);
@@ -489,8 +489,25 @@ function normalizeSet(list) {
  * Refreshing rules never grants permission to take over another controller's proxy.
  * Keep the legacy ownedOnly argument for diagnostics callers; all maintenance now owns-only.
  */
-function refreshCacheAndIcon(done, applyIfPac = false, ownedOnly = false) {
-  enqueueProxyOperation({ kind: 'refresh', applyIfPac, done });
+function refreshCacheAndIcon(done, applyIfPac = false, verifyServer = null) {
+  enqueueProxyOperation({ kind: 'refresh', applyIfPac, verifyServer: verifyServer && typeof verifyServer === 'object' ? verifyServer : null, done });
+}
+
+// Settings read back from Chrome may have different object-key order. Compare
+// the active endpoint or the complete PAC, not just the mode or a save result.
+function proxyValueMatches(actual, expected) {
+  if (!actual || actual.mode !== expected.mode) return false;
+  if (expected.mode === 'fixed_servers') {
+    const endpoint = actual.rules && actual.rules.singleProxy;
+    const target = expected.rules.singleProxy;
+    return !!endpoint && endpoint.scheme === target.scheme && endpoint.host === target.host && endpoint.port === target.port &&
+      !actual.rules.bypassList?.length && !actual.rules.proxyForHttp && !actual.rules.proxyForHttps && !actual.rules.fallbackProxy;
+  }
+  if (expected.mode === 'pac_script') {
+    return !!actual.pacScript && actual.pacScript.data === expected.pacScript.data &&
+      (actual.pacScript.mandatory === true) === expected.pacScript.mandatory;
+  }
+  return true;
 }
 
 function updateCacheAndApply(specificTabId, specificUrl, _retries, traceBoot) {
@@ -603,6 +620,12 @@ function runNextProxyOperation() {
           mark('initial_proxy_get_returned', { mode, control: currentProxyControl });
           let value = null;
           const release = operation.kind === 'release';
+          if (operation.verifyServer) {
+            if (operation.verifyServer.id !== undefined && activeServer?.id !== operation.verifyServer.id) throw new Error('config_changed');
+            if (['pac_script', 'fixed_servers'].includes(mode) && currentProxyControl !== 'controlled_by_this_extension') {
+              throw new Error('proxy_uncontrolled');
+            }
+          }
           if (operation.kind === 'user-mode') {
             if (!['controlled_by_this_extension', 'controllable_by_this_extension'].includes(currentProxyControl)) throw new Error('proxy_uncontrolled');
             const target = operation.mode;
@@ -614,16 +637,14 @@ function runNextProxyOperation() {
               value = { mode: target, rules: { singleProxy: { scheme: activeServer.scheme.toLowerCase(), host: activeServer.host, port: activeServer.port } } };
             } else value = { mode: target };
           } else if (currentProxyControl === 'controlled_by_this_extension') {
-            if (mode === 'pac_script' && (operation.kind === 'maintenance' || operation.applyIfPac)) {
+            if (mode === 'pac_script' && (operation.kind === 'maintenance' || operation.applyIfPac || operation.verifyServer)) {
               if (!pacScriptStr) throw new Error('no_server');
-              if (!details.value.pacScript || details.value.pacScript.data !== pacScriptStr ||
-                  (details.value.pacScript.mandatory === true) !== !cachedProxyFallbackDirect) {
-                value = { mode, pacScript: { data: pacScriptStr, mandatory: !cachedProxyFallbackDirect } };
-              }
-            } else if (mode === 'fixed_servers' && operation.kind === 'maintenance') {
+              value = { mode, pacScript: { data: pacScriptStr, mandatory: !cachedProxyFallbackDirect } };
+              if (proxyValueMatches(details.value, value)) value = null;
+            } else if (mode === 'fixed_servers' && (operation.kind === 'maintenance' || operation.verifyServer)) {
               if (!activeServer) throw new Error('no_server');
               value = { mode, rules: { singleProxy: { scheme: activeServer.scheme.toLowerCase(), host: activeServer.host, port: activeServer.port } } };
-              if (JSON.stringify(details.value.rules) === JSON.stringify(value.rules)) value = null;
+              if (proxyValueMatches(details.value, value)) value = null;
             }
           }
           const completeCurrent = () => {
@@ -660,9 +681,9 @@ function runNextProxyOperation() {
                 checkLastError();
                 observeProxyState(actual, true);
                 if (release && currentProxyControl === 'controlled_by_this_extension') throw new Error('proxy_failed');
-                if (operation.kind === 'user-mode') {
+                if (!release) {
                   if (currentProxyControl !== 'controlled_by_this_extension') throw new Error('proxy_uncontrolled');
-                  if (currentProxyMode !== operation.mode) throw new Error('proxy_failed');
+                  if (!proxyValueMatches(actual.value, value)) throw new Error('proxy_failed');
                 }
                 PSL.info('background', 'Proxy settings applied', { mode: currentProxyMode });
                 completeCurrent();
@@ -706,7 +727,7 @@ function getCloudSyncService() {
     chrome, configuration: ProxySwitchConfiguration, fetch: (...args) => fetch(...args),
     mutateConfiguration: fn => runConfigurationMutation(fn),
     uuid: generateUUID,
-    refresh: () => new Promise((resolve, reject) => refreshCacheAndIcon(error => error ? reject(error) : resolve(), true, true)),
+    refresh: () => new Promise((resolve, reject) => refreshCacheAndIcon(error => error ? reject(error) : resolve(), true, {})),
     report: error => PSL.warn('background', 'Cloud operation failed', error && error.code || 'cloud_failed'),
   });
   return cloudSyncService;
@@ -715,7 +736,7 @@ function notifyCloudConfigurationChange(changes) {
   return getCloudSyncService().changed(changes).catch(error =>
     PSL.warn('background', 'Cloud pending state failed', error && error.code || 'storage_failed'));
 }
-function performCloudUpload() { return getCloudSyncService().upload(); }
+function performCloudUpload(accountRevision) { return getCloudSyncService().upload(accountRevision); }
 function performCloudPreview() { return getCloudSyncService().preview(); }
 function performCloudDownload(previewId) { return getCloudSyncService().apply(previewId); }
 function performCloudUndo() { return getCloudSyncService().undo(); }
@@ -730,7 +751,7 @@ if (typeof ProxySwitchSubscriptionUpdater !== 'undefined') {
   subscriptionUpdater = ProxySwitchSubscriptionUpdater.create({
     chrome, configuration: ProxySwitchConfiguration, subscriptions: ProxySwitchSubscriptions,
     fetch: (...args) => fetch(...args), mutateConfiguration: fn => runConfigurationMutation(fn),
-    refresh: () => new Promise((resolve, reject) => refreshCacheAndIcon(error => error ? reject(error) : resolve(), true, true)),
+    refresh: () => new Promise((resolve, reject) => refreshCacheAndIcon(error => error ? reject(error) : resolve(), true)),
     report: error => PSL.checkpoint('background', 'subscription_update', { code: error && error.code || 'update_failed' }),
   });
 }
@@ -998,7 +1019,7 @@ if (typeof ProxySwitchDiagnostics !== 'undefined') {
     routing: ProxySwitchRouting,
     mutateConfiguration: fn => runConfigurationMutation(fn),
     refresh: () => new Promise((resolve, reject) => {
-      refreshCacheAndIcon((error) => error ? reject(error) : resolve(), true, true);
+      refreshCacheAndIcon((error) => error ? reject(error) : resolve(), true);
     }),
   });
 }

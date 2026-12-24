@@ -147,7 +147,7 @@ ProxySwitch/
 
 4.  **云端备份**：
     *   在设置页面的“云端备份”中，填入 GitHub Token 或 WebDAV 信息即可备份/恢复配置。
-    *   编辑后点击“保存设置”；也可直接上传或恢复，操作前会先保存当前备份设置。使用自动备份前，请先保存服务、凭据和自动上传选项。
+    *   编辑后点击“保存设置”；也可直接上传或恢复，操作前会先保存当前备份设置。新开启自动上传或更换备份目标后，先选择方向：已有备份请下载并确认恢复；要以本机为准则手动上传一次。预览期间暂停自动上传。
 
 5.  **语言与主题**：
     *   打开“设置 → 通用设置”，选择语言及跟随系统、浅色或深色主题。
@@ -379,7 +379,7 @@ Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and mai
 
 4.  **Cloud Backup**:
     *   In the Options page under "Cloud Backup", enter your GitHub Token or WebDAV details to backup or restore your configuration.
-    *   Choose **Save settings**, or upload/restore to save current backup settings before the operation. Save the provider, credentials, and auto-upload preference before using automatic backup.
+    *   Choose **Save settings**, or upload/restore to save current backup settings before the operation. After enabling auto-upload or changing destinations, download and confirm a restore to keep an existing backup, or upload once to replace it with local settings. Automatic uploads pause during restore previews.
 
 5.  **Language and Theme**:
     *   Open **Options → General** to select a language and System, Light, or Dark theme.
