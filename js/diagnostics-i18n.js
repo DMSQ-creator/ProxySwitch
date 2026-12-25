@@ -475,10 +475,14 @@
     catch (_) { return normalizeLanguage(root.navigator && root.navigator.language); }
   }
   let language = browserLanguage();
+  function setDocumentLanguage() {
+    if (root.document?.documentElement) root.document.documentElement.lang = language.replace('_', '-');
+  }
+  setDocumentLanguage();
   function updateLanguage(value) {
     const next = !value || value === 'auto' ? browserLanguage() : normalizeLanguage(value);
     if (next === language) return;
-    language = next;
+    language = next; setDocumentLanguage();
     listeners.forEach(function (callback) {
       try { callback(language); } catch (_) { /* One view must not block other subscribers. */ }
     });

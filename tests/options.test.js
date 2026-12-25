@@ -1242,3 +1242,56 @@ test('changing login identity requires a fresh password; disabling sign-in does 
     assert.deepEqual(page.calls[0].proxyAuth, { id: 'fixture', clear: true });
   }
 });
+
+test('cloud preview and undo use the displayed destination and the receipt captured before opening the dialog', async () => {
+  const page = harness({ data: { cloudAccountRevision: 7, cloudRestoreUndo: { id: 'first' } }, dialog: true });
+  page.run('initSyncModule(); renderAll()');
+  const dialog = page.element('configurationPreview');
+  dialog.showModal = () => { dialog.open = true; }; dialog.close = () => { dialog.open = false; };
+  const undo = page.element('cloudUndoBtn').onclick(); await page.flush();
+  page.run("refreshCloudMetadata({cloudRestoreUndo:{newValue:{id:'second'}},cloudAccountRevision:{newValue:8}},'local')");
+  page.element('configurationPreviewConfirm').onclick(); await undo;
+  assert.deepEqual(page.calls[0], { type: 'MANUAL_SYNC_UNDO', receiptId: 'first', accountRevision: 7 });
+  const preview = page.element('cloudDownloadBtn').onclick(); await page.flush();
+  assert.equal(page.calls.at(-1).accountRevision, 7);
+  page.element('configurationPreviewCancel').onclick(); await preview;
+});
+
+test('an imported leading dot needs confirmation; a failed application reports saved but unconfirmed', async () => {
+  const page = harness({ data: { userRules: ['.legacy.example'] }, reply: () => ({ success: false, error: 'proxy_failed' }) });
+  page.run('initRuleModule()');
+  page.element('ruleFile').onchange({ target: { files: [{ content: '[".new.example"]' }] } });
+  await page.latestReader().promise; await page.flush();
+  assert.match(page.confirms[0], /importDot/);
+  assert.deepEqual(page.data.userRules, ['.legacy.example', 'new.example']);
+  assert.equal(page.calls.at(-1).applyIfPac, true);
+  assert.equal(page.element('ruleOperationStatus').textContent, 'applyUnconfirmed');
+});
+
+test('saved cloud credentials do not refill password inputs and are preserved when blank', async () => {
+  const page = harness({ data: { gitToken: 'synthetic-token', davPass: 'synthetic-pass' } });
+  page.run('initSyncModule(); renderAll()');
+  for (const field of ['gitToken', 'davPass']) assert.equal(page.element(field).value, '');
+  assert.equal(page.run('Object.keys(readSyncDrafts()).length'), 0);
+  page.element('davPass').value = 'replacement'; await page.element('saveSyncSettingsBtn').click(); await page.flush();
+  assert.equal(page.element('davPass').value, ''); assert.equal(page.data.davPass, 'replacement');
+});
+
+test('a staged manual subscription cannot commit across A → B → A even with identical cache and URL', async () => {
+  const page = harness({ data: { gfwSourceRevision: 3, gfwlistUrl: 'https://a.example/list', gfwDomains: ['old.example'] },
+    fetch: async () => ({ ok: true, text: async () => '||new.example' }) });
+  page.run('initGfwModule()'); await page.element('updateGfwBtn').click();
+  page.data.gfwSourceRevision = 5;
+  await page.element('applyGfwPreviewBtn').click(); await page.flush();
+  assert.deepEqual(page.data.gfwDomains, ['old.example']);
+  assert.equal(page.element('gfwOperationStatus').textContent, 'msgConfigurationChanged');
+});
+
+test('acknowledged server saves with unconfirmed settings never claim the route changed', async () => {
+  for (const applyState of ['failed', 'pending', 'external']) {
+    const page = harness({ data: { serverList: ['a','b'].map(id => ({ id, name: id, scheme: 'HTTP', host: '127.0.0.1', port: 8000 })), activeServerId: 'a' },
+      reply: () => ({ success: true, mode: 'fixed_servers', levelOfControl: 'controlled_by_this_extension', applyState }) });
+    page.run("activateServer('b')"); await page.flush();
+    assert.equal(page.element('serverOperationStatus').textContent, 'popServerApplyPending');
+  }
+});

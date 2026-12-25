@@ -399,3 +399,23 @@ test('a legacy server edit cannot erase a newer login and an expired queued gran
   await assert.rejects(saving, { code: 'invalid_proxy_auth' });
   assert.equal(f.state.writes.length, 1); assert.equal(f.data.proxyCredentials[0].password, login.password);
 });
+
+test('private URL consent is scoped to the displayed account; a new WebDAV address cannot inherit a password', async () => {
+  const f = fixture({ syncProvider: 'webdav', davUrl: 'https://backup.example/', davUser: 'u', davPass: 'synthetic', cloudAccountRevision: 1 });
+  const stale = f.expected(['cloudIncludePrivateUrl', 'cloudAccountRevision']);
+  await assert.rejects(f.store.save({ davUrl: 'https://other.example/' }, f.expected(['davUrl', 'cloudAccountRevision'])), { code: 'dav_password_required' });
+  assert.equal(f.data.davUrl, 'https://backup.example/');
+  const consent = await f.store.save({ cloudIncludePrivateUrl: true }, stale);
+  assert.equal(consent.cloudAccountRevision, 2);
+  await f.store.save({ davUrl: 'https://other.example/', davPass: 'new-fixture' }, f.expected(['davUrl', 'davPass', 'cloudAccountRevision']));
+  assert.equal(f.data.cloudIncludePrivateUrl, false);
+  await assert.rejects(f.store.save({ cloudIncludePrivateUrl: true }, stale), { code: 'config_changed' });
+});
+
+test('source A → B → A and changing the cache each invalidate in-flight downloads', async () => {
+  const f = fixture({ gfwlistUrl: 'https://a.example/' });
+  for (const url of ['https://b.example/', 'https://a.example/']) await f.store.save({ gfwlistUrl: url }, f.expected(['gfwlistUrl']));
+  assert.equal(f.data.gfwSourceRevision, 2);
+  await f.store.save({ gfwDomains: ['one.example'] }, f.expected(['gfwDomains']));
+  assert.equal(f.data.gfwSourceRevision, 3);
+});

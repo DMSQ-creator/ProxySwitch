@@ -20,6 +20,11 @@
     }
   }
 
+  function isSessionKey(key) {
+    const store = root.ProxySwitchConfigurationStore || (typeof require === 'function' ? require('./configuration-store.js') : null);
+    return store?.isSessionKey(key) === true;
+  }
+
   function unique(records, id) {
     if (!Array.isArray(records)) return;
     const found = records.filter(item => item && item.id === id);
@@ -50,7 +55,13 @@
       }
     }
 
-    async function lookup(challenger, incognito, current) {
+    async function readLogin(key) {
+      const items = await read(chrome.storage.session, 'get', [key]);
+      return items[key];
+    }
+
+    async function lookup(challenger, incognito, request) {
+      const { current } = request;
       if (!await allowed() || !current()) return;
       const settings = await read(chrome.proxy.settings, 'get', { incognito });
       if (!current() || settings?.levelOfControl !== 'controlled_by_this_extension' ||
@@ -62,21 +73,34 @@
       const server = unique(data.serverList, id);
       const target = endpoint(server);
       if (!target || target.host !== challenger.host || target.port !== challenger.port) return;
-      const secret = unique(data.proxyCredentials, id);
-      const bound = endpoint(secret);
+      const record = unique(data.proxyCredentials, id);
+      const bound = endpoint(record);
       if (!bound || bound.scheme !== target.scheme || bound.host !== target.host || bound.port !== target.port ||
-          !configuration.validProxyLogin(secret.username, secret.password) ||
           matchesProxy(settings, server, data) !== true) return;
-      // Change events can arrive after API callbacks. Re-read both the owner
-      // and the local revision before answering, without fetching secrets again.
-      const [granted, latest, selection] = await Promise.all([
+      const session = Object.hasOwn(record, 'sessionKey');
+      const key = record.sessionKey;
+      if (session && (!isSessionKey(key) || !Number.isSafeInteger(proxyAuthRevision) || proxyAuthRevision < 1 ||
+          'username' in record || 'password' in record)) return;
+      if (session) request.sessionKey = key;
+      const secret = session ? await readLogin(key) : record;
+      if (!current() || !configuration.validProxyLogin(secret?.username, secret?.password)) return;
+      // Change events can arrive after API callbacks. Re-check ownership and
+      // revision after resolving the login, including session expiry or reset.
+      const [granted, latest, selection, confirmed] = await Promise.all([
         allowed(), read(chrome.proxy.settings, 'get', { incognito }),
-        read(chrome.storage.local, 'get', ['activeServerId', 'proxyAuthRevision']),
+        read(chrome.storage.local, 'get', session ? loginKeys : ['activeServerId', 'proxyAuthRevision']),
+        session ? readLogin(key) : null,
       ]);
       if (!current() || !granted || selection.activeServerId !== id || selection.proxyAuthRevision !== proxyAuthRevision ||
           latest?.levelOfControl !== 'controlled_by_this_extension' || latest.value?.mode !== settings.value.mode ||
           matchesProxy(latest, server, data) !== true) return;
-      return { binding: JSON.stringify([revocations, incognito, id, target.scheme, target.host, target.port, proxyAuthRevision]),
+      if (session) {
+        const entry = unique(selection.proxyCredentials, id);
+        if (entry?.sessionKey !== key || !configuration.credentialMatches(record, entry) ||
+            !configuration.credentialMatches(record, unique(selection.serverList, id)) ||
+            confirmed?.username !== secret.username || confirmed.password !== secret.password) return;
+      }
+      return { binding: JSON.stringify([revocations, incognito, id, target.scheme, target.host, target.port, proxyAuthRevision, key]),
         credentials: { username: secret.username, password: secret.password } };
     }
 
@@ -95,7 +119,7 @@
       // Never evict a live retry guard to make room for another request.
       if (pending.has(id) || (!retry && pending.size + answered.size >= limit)) return callback({});
 
-      const request = { finish };
+      const request = { finish, current };
       const timer = setTimeout(finish, timeout);
       pending.set(id, request);
       function current() {
@@ -111,7 +135,7 @@
         try {
           if (!current()) return;
           const peer = { host: challenger.host.toLowerCase(), port: challenger.port };
-          const result = await lookup(peer, incognito === true, current);
+          const result = await lookup(peer, incognito === true, request);
           if (!result || !current()) return;
           // Never submit a second login or cancel a different proxy's challenge.
           if (retry) return finish(retry.binding === result.binding ? { cancel: true } : {});
@@ -163,6 +187,11 @@
       chrome.permissions.onRemoved.addListener(change => { if (relevant(change)) detach(); });
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'local' && keys.some(key => key in changes)) invalidate();
+        if (area === 'session') {
+          for (const request of [...pending.values()]) {
+            if (request.sessionKey && Object.hasOwn(changes, request.sessionKey)) request.finish();
+          }
+        }
       });
       chrome.proxy.settings.onChange.addListener(invalidate);
       // The provider capability is declared in our manifest on Chrome 108+.

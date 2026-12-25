@@ -408,9 +408,19 @@ const PSL = (function () {
     };
   }
 
-  async function readChromeStorage() {
+  async function diagnosticData(includeCounts = false) {
+    const storage = chrome.storage.local;
+    // getKeys was added in Chrome 130. Retain the legacy path on older builds.
+    if (typeof storage.getKeys !== 'function') return storage.get(null);
+    const metadata = new Set([CHROME_CLEAR_BEFORE_KEY, CHROME_GENERATION_KEY, LEGACY_STORAGE_KEY]);
+    if (includeCounts) for (const key of ['serverList', 'activeServerId', 'userRules', 'userWhitelist', 'tempRules', 'gfwDomains', 'pacScriptData', 'pacHash']) metadata.add(key);
+    const keys = (await storage.getKeys()).filter(key => key.startsWith(LOG_PREFIX) || key.startsWith(BOOT_PREFIX) || metadata.has(key));
+    return storage.get(keys);
+  }
+
+  async function readChromeStorage(includeCounts = false) {
     await flush();
-    return chrome.storage.local.get(null);
+    return diagnosticData(includeCounts);
   }
 
   async function getLogs() {
@@ -447,7 +457,7 @@ const PSL = (function () {
       [CHROME_GENERATION_KEY]: generation,
       [CHROME_CLEAR_BEFORE_KEY]: cutoff,
     });
-    const data = await chrome.storage.local.get(null);
+    const data = await diagnosticData();
     const removeKeys = Object.entries(data)
       .filter(([key, value]) => key.startsWith(LOG_PREFIX) && !isEntryVisible(value, generation, cutoff))
       .map(([key]) => key);
@@ -473,7 +483,7 @@ const PSL = (function () {
     if (prunePromise) return prunePromise;
     prunePromise = (async () => {
       if (pageStorageAvailable) prunePageStorage();
-      const data = await chrome.storage.local.get(null);
+      const data = await diagnosticData();
       const cutoff = Number(data[CHROME_CLEAR_BEFORE_KEY] || 0);
       const generation = String(data[CHROME_GENERATION_KEY] || '');
       const removeKeys = [];
@@ -788,7 +798,7 @@ const PSL = (function () {
   async function getDiagnosticSnapshot() {
     const pageEntries = readPageEntries();
     const pageStorageOk = pageStorageAvailable && !lastPageReadError;
-    const storageResult = await settleWithTimeout(readChromeStorage(), 1500, 'chrome.storage.local.get');
+    const storageResult = await settleWithTimeout(readChromeStorage(true), 1500, 'chrome.storage.local.get');
     const data = storageResult.ok && storageResult.value ? storageResult.value : {};
     // Diagnose against both bounded backends before trimming the general event
     // timeline. Otherwise later worker noise can hide a retained popup failure.

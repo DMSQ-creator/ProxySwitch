@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <script src="../js/page-boot.js"></script>
@@ -24,6 +24,7 @@
         <span id="pageLoadingState" class="loading-state" style="display:none;"></span>
         <div id="routingDetails" class="routing-details" hidden>
           <p id="routingDetailsText"></p>
+          <p id="appliedStatus" hidden></p>
           <p class="route-disclaimer">__MSG_popExpectedRoutingHint__</p>
           <p id="routingScopeText"></p>
         </div>
@@ -36,6 +37,7 @@
           <button type="button" class="mode-btn" id="mode-direct" aria-pressed="false" title="__MSG_popTitleDirect__">__MSG_popModeDirect__</button>
           <button type="button" class="mode-btn" id="mode-system" aria-pressed="false" title="__MSG_popTitleSystem__">__MSG_popModeSystem__</button>
         </div>
+        <button type="button" class="btn-action" id="retryProxyBtn" hidden>__MSG_applyRetry__</button>
         <p id="proxyControlMessage" class="rule-message error" role="status" aria-live="polite" style="display:none;"></p>
       </section>
       <section id="actionArea" class="site-section" aria-labelledby="siteRulesLabel" style="display:none;">

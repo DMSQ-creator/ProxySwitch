@@ -55,3 +55,17 @@ test('Chromium implicit bypass is distinguished from PAC rules and ordinary priv
   const external = query.inspect('localhost', config, { value: { mode: 'fixed_servers' }, levelOfControl: 'controlled_by_other_extensions' }, routing);
   assert.equal(external.browserBypass, false, 'foreign manual bypass exceptions are not assumed');
 });
+
+test('Chrome settings inconsistent with the configured PAC or fixed endpoint are not presented as a known route', () => {
+  const settings = own('pac_script');
+  settings.value.pacScript = { data: 'function FindProxyForURL(){return "DIRECT";}' };
+  for (const current of [settings, { ...own('fixed_servers'), value: { mode: 'fixed_servers', rules: { singleProxy: { scheme: 'socks5', host: 'other.example', port: 8030 } } } }]) {
+    const result = query.inspect('site.example', config, current, routing);
+    assert.equal(result.current.route, 'unknown'); assert.equal(result.automatic.route, 'proxy');
+    assert.equal(result.endpoint, null); assert.equal(result.unconfirmed, true);
+  }
+  settings.value.pacScript.data = routing.buildPac(config.serverList[0], routing.prepare(config));
+  assert.equal(query.inspect('site.example', config, settings, routing).current.route, 'proxy');
+  settings.value.pacScript.mandatory = true;
+  assert.equal(query.inspect('site.example', config, settings, routing).current.route, 'unknown');
+});

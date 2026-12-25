@@ -110,3 +110,16 @@ test('a truncated UTF-8 sequence is rejected with an encoding explanation', asyn
   const reader = { read: async () => chunks.length ? { value: chunks.shift() } : { done: true }, cancel: async () => {}, releaseLock() {} };
   await assert.rejects(subscriptions.readResponse({ body: { getReader: () => reader } }), error => error.code === 'invalid_encoding');
 });
+
+test('a full old PAC is replaceable in the same commit, but rollback data is never expendable', async () => {
+  const proposal = { gfwDomains: ['new.example'], gfwPrevious: { domains: ['old.example'] } };
+  let canFree = true;
+  const chrome = { runtime: {}, storage: { local: { QUOTA_BYTES: 10485760, getBytesInUse(keys, cb) {
+    cb(!keys ? 10485740 : keys.includes('pacScriptData') && canFree ? 3000000 : 5);
+  } } } };
+  const cache = await subscriptions.preflight(chrome, proposal);
+  assert.deepEqual(cache, { pacScriptData: null, pacCacheCompact: true });
+  canFree = false;
+  await assert.rejects(subscriptions.preflight(chrome, proposal), { code: 'storage_quota' });
+  assert.deepEqual(proposal.gfwPrevious.domains, ['old.example']);
+});

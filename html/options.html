@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -26,6 +26,7 @@
   <main class="app-main">
     <div class="container">
       <div id="storageReadonlyWarning" class="storage-readonly-warning" role="alert" hidden></div>
+      <div id="applyNotice" class="setup-notice" role="status" aria-live="polite" hidden><span id="applyNoticeText"></span><button type="button" class="btn btn-ghost btn-sm" id="retryApplyBtn">__MSG_applyRetry__</button></div>
       <div id="section-server" class="section active">
         <header class="section-heading"><h2>__MSG_titleServer__</h2><button id="addServerBtn" class="btn btn-primary btn-sm"><span data-icon="plus" aria-hidden="true"></span>__MSG_btnAddServer__</button></header>
         <div id="serverSetupNotice" class="setup-notice" hidden><div><strong>__MSG_titleServerSetup__</strong><p id="serverSetupDescription" class="help-text"></p></div><div class="actions"><button id="editSetupServerBtn" class="btn btn-ghost btn-sm">__MSG_btnCheckServer__</button><button id="confirmServerSetupBtn" class="btn btn-primary btn-sm">__MSG_btnConfirmServer__</button></div></div>
@@ -49,6 +50,8 @@
                 <div class="form-group"><label for="editAuthUser">__MSG_authUsername__</label><input id="editAuthUser" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" aria-describedby="proxyAuthHelp"></div>
                 <div class="form-group"><label for="editAuthPassword">__MSG_authPassword__</label><input id="editAuthPassword" type="password" autocomplete="new-password" spellcheck="false" maxlength="2048" aria-describedby="proxyAuthHelp proxyAuthKeep"></div>
               </div>
+              <label class="auth-switch"><input type="checkbox" id="editAuthSession"><span>__MSG_authSession__</span></label>
+              <p class="help-text auth-caution" id="sessionExpired" hidden>__MSG_authSessionExpired__</p>
               <p class="help-text" id="proxyAuthKeep" hidden>__MSG_authKeep__</p>
             </div>
           </div>
@@ -74,7 +77,7 @@
           <div class="rule-feedback"><p id="ruleOperationStatus" class="operation-status" role="status" aria-live="polite" hidden></p><button id="ruleUndoBtn" class="btn btn-ghost btn-sm" hidden><span data-icon="undo" aria-hidden="true"></span>__MSG_btnUndo__</button></div>
           <div id="ruleConflictDetails" class="rule-conflict-details" role="status" aria-live="polite" hidden></div>
           <div class="rule-list" id="ruleListContainer"></div>
-          <div class="rule-footer"><div class="actions"><button id="ruleExportBtn" class="btn btn-ghost btn-sm"><span data-icon="download" aria-hidden="true"></span>__MSG_btnExport__</button><button id="ruleImportBtn" class="btn btn-ghost btn-sm"><span data-icon="upload" aria-hidden="true"></span>__MSG_btnImport__</button><input type="file" id="ruleFile" hidden accept=".json"></div><button id="ruleClearBtn" class="btn btn-ghost btn-sm text-danger"><span data-icon="trash" aria-hidden="true"></span>__MSG_btnClearList__</button></div>
+          <div class="rule-footer"><div class="actions"><button type="button" id="legacyDotBtn" class="btn btn-ghost btn-sm" hidden>__MSG_legacyDot__</button><button id="ruleExportBtn" class="btn btn-ghost btn-sm"><span data-icon="download" aria-hidden="true"></span>__MSG_btnExport__</button><button id="ruleImportBtn" class="btn btn-ghost btn-sm"><span data-icon="upload" aria-hidden="true"></span>__MSG_btnImport__</button><input type="file" id="ruleFile" hidden accept=".json"></div><button id="ruleClearBtn" class="btn btn-ghost btn-sm text-danger"><span data-icon="trash" aria-hidden="true"></span>__MSG_btnClearList__</button></div>
         </div>
       </div>
       <div id="section-gfw" class="section">
@@ -114,6 +117,12 @@
           <p class="info-tip muted-tip">__MSG_txtSyncTip__</p>
           <div id="panelGithub" class="provider-panel"><div class="form-group"><label for="gitToken">__MSG_lblToken__</label><input type="password" id="gitToken" placeholder="ghp_xxxxxxxxxxxx…" autocomplete="off"><p class="help-text">__MSG_txtTokenHint__</p></div></div>
           <div id="panelWebdav" class="provider-panel" style="display:none"><div class="form-group"><label for="davUrl">__MSG_lblServerAddr__</label><input type="text" id="davUrl" placeholder="https://dav.jianguoyun.com/dav/" spellcheck="false"></div><div class="form-grid"><div><label for="davUser">__MSG_lblAccount__</label><input type="text" id="davUser" autocomplete="off"></div><div><label for="davPass">__MSG_lblPassword__</label><input type="password" id="davPass" autocomplete="off"></div></div></div>
+          <div class="actions"><button type="button" class="btn btn-ghost btn-sm" id="clearCloudSecretBtn" hidden>__MSG_cloudClearSecret__</button></div>
+          <details class="cloud-privacy"><summary>__MSG_cloudSourcePrivate__</summary>
+            <label class="checkbox-label"><input type="checkbox" id="cloudIncludePrivateUrl">__MSG_cloudPrivateUrl__</label>
+          </details>
+          <p id="cloudHealth" class="help-text" role="status" hidden></p>
+          <div id="cloudConflictBox" class="setup-notice" hidden><span role="alert">__MSG_cloudConflict__</span><div class="actions"><button id="compareCloudBtn" type="button" class="btn btn-ghost btn-sm">__MSG_cloudCompare__</button><button id="overwriteCloudBtn" type="button" class="btn btn-ghost btn-sm text-danger">__MSG_cloudOverwrite__</button></div></div>
           <p id="cloudChoiceNotice" class="operation-status warning" role="status" hidden>__MSG_txtCloudChoice__</p>
           <p class="help-text backup-draft-hint">__MSG_txtBackupDraftHint__</p>
           <div class="actions"><button id="saveSyncSettingsBtn" class="btn btn-ghost"><span data-icon="check" aria-hidden="true"></span>__MSG_btnSaveBackupSettings__</button><button id="cloudUploadBtn" class="btn btn-primary"><span data-icon="upload" aria-hidden="true"></span>__MSG_btnUpload__</button><button id="cloudDownloadBtn" class="btn btn-ghost"><span data-icon="download" aria-hidden="true"></span>__MSG_btnDownload__</button><button id="cloudUndoBtn" class="btn btn-ghost" disabled><span data-icon="undo" aria-hidden="true"></span>__MSG_btnRestoreUndo__</button></div>
@@ -135,6 +144,7 @@
   <script src="../js/utils.js"></script>
   <script src="../js/logger.js"></script>
   <script src="../js/configuration.js"></script>
+  <script src="../js/configuration-store.js"></script>
   <script src="../js/subscriptions.js"></script>
   <script src="../js/rule-annotations.js"></script>
   <script src="../js/rule-annotations-ui.js"></script>

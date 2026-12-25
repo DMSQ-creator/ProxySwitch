@@ -402,7 +402,7 @@
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = null;
     if (!open || document.hidden || destroyed) return;
-    pollTimer = setTimeout(async () => { if (hasAutomatic()) refreshSource(); await readState(); schedulePoll(); }, 1000);
+    pollTimer = setTimeout(async () => { if (hasAutomatic()) refreshSource(); await readState(); schedulePoll(); }, state?.session || automaticEnabled() || pendingMutation || state?.trial || state?.ruleUndo || readError ? 1000 : 3000);
   }
 
   function scheduleHomeRefresh() {
@@ -685,7 +685,7 @@
     if (trial) content.appendChild(trialCard(trial));
     if (!session && !hasAutomatic()) { if (!other && sourceValid) emptyState(content); return; }
     if (hasAutomatic() && !automaticEnabled() && (!session || session.auto)) return;
-    if (state.mode !== 'pac_script') content.appendChild(el('p', 'ps-diag-notice', t('diagModeRequired')));
+    if (state.mode !== 'pac_script') content.appendChild(el('p', 'ps-diag-notice', t(state.applyPending ? 'diagRulesUnconfirmed' : 'diagModeRequired')));
     if (rows.some(row => row.stale)) content.appendChild(el('p', 'ps-diag-notice', t(rows.every(row => row.stale) ? 'diagWaitingNewRequests' : 'diagOldRecordsHint')));
     const stopKeys = { navigation: 'diagNavigation', permission_revoked: 'diagPermissionRevoked' };
     if (session && stopKeys[session.stopReason] && !session.auto) content.appendChild(el('p', 'ps-diag-notice', t(stopKeys[session.stopReason])));

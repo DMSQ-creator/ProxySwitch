@@ -14,7 +14,7 @@
   const RULE_UNDO_MS = 10 * 60000;
   const MAX_DOMAINS = 200;
   const MAX_REQUESTS = 1000;
-  function create({ chrome, routing, refresh, mutateConfiguration = fn => fn(), now = Date.now, uuid = () => crypto.randomUUID() }) {
+  function create({ chrome, routing, refresh, proxyConfirmed, mutateConfiguration = fn => fn(), now = Date.now, uuid = () => crypto.randomUUID() }) {
     const automatic = root.ProxySwitchRequestRecorder ? root.ProxySwitchRequestRecorder.create({ chrome, routing, now, uuid }) : null;
     let session = null;
     let trial = null;
@@ -351,7 +351,7 @@
       return granted;
     }
     async function configuration() {
-      const config = await read(CONFIG_KEYS);
+      const config = await read([...CONFIG_KEYS, 'proxyRuntimeStatus']);
       const signature = JSON.stringify(CONFIG_KEYS.slice(0, 4).map(key => config[key] || []));
       if (signature !== configSignature) { prepared = routing.prepare(config); configSignature = signature; conflictDetails.clear(); }
       return config;
@@ -420,7 +420,10 @@
       if (automaticEnabled()) adoptAutomatic(Number.isInteger(tabId) ? tabId : session && session.tabId);
       const [config, settings, hasPermission] = await Promise.all([configuration(), proxy(), permission()]);
       let mode = settings && settings.value ? settings.value.mode : 'direct';
-      if (mode === 'pac_script' && settings.levelOfControl !== 'controlled_by_this_extension') mode = 'unknown';
+      const applyPending = ['pac_script', 'fixed_servers'].includes(mode) &&
+        (settings.levelOfControl !== 'controlled_by_this_extension' || ['external', 'pending', 'failed'].includes(config.proxyRuntimeStatus?.applyState) ||
+          (proxyConfirmed && !proxyConfirmed(settings.value)) || false);
+      if (applyPending) mode = 'unknown';
       const route = host => routing.evaluate(host, prepared, { mode, trial, now: now() });
       const undoMatches = !!(ruleUndo && ruleUndo.expiresAt > now() && !ruleUndo.invalidated &&
         (config[ruleKey(ruleUndo.direction)] === undefined || Array.isArray(config[ruleKey(ruleUndo.direction)])) &&
@@ -445,7 +448,7 @@
           ...(ruleUndo.context === 'auto' ? { context: 'auto' } : {}),
         } : null,
         ...(automatic ? { autoCapture: automatic.status() } : {}),
-        mode,
+        mode, applyPending,
         permission: hasPermission,
         rows: Array.from(rows.values(), row => {
           const conflictProxy = routing.conflict(row.host, prepared, 'proxy');

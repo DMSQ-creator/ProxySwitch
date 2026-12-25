@@ -68,8 +68,8 @@ a [data-icon] { margin-left: 5px; }
 .setup-notice[hidden], .rule-conflict-details[hidden] { display: none; }
 .setup-notice strong { color: var(--text-main); font-size: 14px; }
 .route-test { margin-top: 20px; }
-.route-test summary, .proxy-advanced summary { cursor: pointer; color: var(--text-main); font-size: 14px; font-weight: 500; }
-.route-test label, .proxy-advanced label { margin-top: 16px; }
+.route-test summary, .proxy-advanced summary, .cloud-privacy summary { cursor: pointer; color: var(--text-main); font-size: 14px; font-weight: 500; }
+.route-test label, .proxy-advanced label, .cloud-privacy label { margin-top: 16px; }
 .proxy-advanced select { max-width: 100%; }
 .proxy-advanced .actions { margin-top: 12px; }
 .rule-conflict-details { padding: 10px 12px; margin: 12px 0; background: var(--warning-bg); border-radius: var(--radius-sm); color: var(--text-main); font-size: 13px; line-height: 1.6; }

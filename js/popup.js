@@ -370,6 +370,7 @@ function refreshLocalizedUI() {
 }
 
 function loadLanguagePack(lang) {
+  if (document.documentElement) document.documentElement.lang = String(lang === 'auto' ? chrome.i18n.getUILanguage?.() || 'en' : lang).replace('_', '-');
   if (lang === requestedLanguage) return languageLoadPromise;
   requestedLanguage = lang;
   const requestId = ++languageRequestId;
@@ -564,12 +565,40 @@ function operationFeedback(key, error = false) {
   renderOperationFeedback();
 }
 
+function appliedOrInactive(reply) {
+  return !!reply?.success && !['pending', 'failed', 'external'].includes(reply.applyState);
+}
+
+function unconfirmedProxy() {
+  return ['fixed_servers', 'pac_script'].includes(currentMode) &&
+    (['not_controllable', 'controlled_by_other_extensions'].includes(proxyLevelOfControl) ||
+      ['pending', 'external', 'failed'].includes(proxyRuntimeStatus?.applyState) ||
+      proxyRuntimeStatus?.applyState === 'confirmed' && proxyRuntimeStatus.mode !== currentMode);
+}
+
+async function retryProxyApply() {
+  if (!beginOperation()) return;
+  try {
+    const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, applyIfPac: true }, 8500, 'REFRESH_PROXY');
+    const ok = result?.success && result.applyState === 'confirmed';
+    operationFeedback(ok ? 'applyConfirmed' : 'applyUnconfirmed', !ok);
+  } finally { finishOperation(); await loadBaseConfig(); }
+}
+
 function renderProxyControl() {
   const unavailable = proxyLevelOfControl === 'not_controllable' || proxyLevelOfControl === 'controlled_by_other_extensions';
   const proxyError = proxyRuntimeStatus && proxyRuntimeStatus.error && proxyRuntimeStatus.mode === currentMode &&
     (currentMode === 'pac_script' || currentMode === 'fixed_servers');
-  els.proxyControlMessage.textContent = unavailable ? i18n('popErrProxyControl') : proxyError ? i18n('popProxyRuntimeError') : '';
-  els.proxyControlMessage.style.display = unavailable || proxyError ? 'block' : 'none';
+  const pending = unconfirmedProxy();
+  const retry = document.getElementById('retryProxyBtn');
+  if (retry) { retry.hidden = !pending || unavailable || proxyRuntimeStatus?.applyState === 'external'; retry.onclick = retryProxyApply; }
+  const status = document.getElementById('appliedStatus');
+  if (status) {
+    status.hidden = pending || proxyRuntimeStatus?.applyState !== 'confirmed' || currentMode !== proxyRuntimeStatus?.mode;
+    status.textContent = status.hidden ? '' : i18n('applyConfirmed');
+  }
+  els.proxyControlMessage.textContent = unavailable || pending && proxyRuntimeStatus?.applyState === 'external' ? i18n('popErrProxyControl') : pending ? i18n('applyUnconfirmed') : proxyError ? i18n('popProxyRuntimeError') : '';
+  els.proxyControlMessage.style.display = unavailable || pending || proxyError ? 'block' : 'none';
 }
 
 function syncMutationControls() {
@@ -687,11 +716,11 @@ async function reconcileLateConfiguration(reply, items, expected, modeVersion) {
   const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', ...(server ? { verifyServer: true, serverId: items.activeServerId } : { applyIfPac: true }) }, 2500, 'REFRESH_PROXY');
   if (whitelist) {
     whitelistState.rules = (reply.items || items).userWhitelist;
-    whitelistState.messageKey = result && result.success ? removed ? 'popWhitelistRemoved' : 'popWhitelistSaved' : 'popWhitelistApplyPending';
+    whitelistState.messageKey = appliedOrInactive(result) ? removed ? 'popWhitelistRemoved' : 'popWhitelistSaved' : 'popWhitelistApplyPending';
     whitelistState.error = false;
     refreshWhitelistUI();
   } else if (modeVersion === modeRequestId && !mutationBusy()) {
-    operationFeedback(result && result.success ? server ? 'popServerSaved' : removed ? 'popRuleRemoved' : 'popRuleSaved' : server ? 'popServerApplyPending' : 'popRuleApplyPending');
+    operationFeedback(appliedOrInactive(result) ? server ? 'popServerSaved' : removed ? 'popRuleRemoved' : 'popRuleSaved' : server ? 'popServerApplyPending' : 'popRuleApplyPending');
   }
   await loadBaseConfig();
   if (currentTabDomain) checkDomainStatusWrapper(currentTabLoading);
@@ -817,7 +846,7 @@ async function updateWhitelist(add) {
     checkDomainStatusWrapper(currentTabLoading);
     // The worker applies this only if the actual proxy mode is still Auto.
     const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 2500, 'REFRESH_PROXY');
-    if (!result || !result.success) whitelistState.messageKey = 'popWhitelistApplyPending';
+    if (!appliedOrInactive(result)) whitelistState.messageKey = 'popWhitelistApplyPending';
   } catch (error) {
     whitelistState.messageKey = error.code === 'config_changed' ? 'popErrConfigChanged' : saved ? 'popWhitelistApplyPending' : 'popErrWhitelist';
     whitelistState.error = true;
@@ -978,12 +1007,15 @@ function checkDomainStatus(items, opts) {
     statusClass = 'status-direct';
   }
 
+  if (unconfirmedProxy()) {
+    text = i18n('applyUnconfirmed'); expectedRoute = 'unknown'; routeSource = ''; icon = 'clock'; statusClass = 'status-temp';
+  }
   els.routingDetailsText.textContent = text;
   els.status.textContent = currentMode === 'pac_script'
     ? i18n(expectedRoute === 'proxy' ? 'popRouteExpectedProxy' : expectedRoute === 'direct' ? 'popRouteExpectedDirect' : 'popRoutePending')
     : currentMode ? text : i18n('popRoutePending');
   setStatusIcon(icon);
-  setRouteAppearance(routeIconKey(currentMode, routeSource, expectedRoute));
+  setRouteAppearance(unconfirmedProxy() ? 'pac_gray' : routeIconKey(currentMode, routeSource, expectedRoute));
   els.pageLoadingState.textContent = i18n('popPageLoadingCompact');
   els.pageLoadingState.style.display = isLoading ? 'block' : 'none';
 
@@ -1035,7 +1067,7 @@ els.serverSelect.onchange = async () => {
     saved = true;
     configuredActiveServerId = id;
     const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, serverId: id }, 8000, 'REFRESH_PROXY');
-    operationFeedback(result?.success ? 'popServerSaved' : 'popServerApplyPending');
+    operationFeedback(appliedOrInactive(result) ? 'popServerSaved' : 'popServerApplyPending');
   } catch (error) {
     if (!saved) {
       configuredActiveServerId = previousId;
@@ -1063,7 +1095,7 @@ async function setMode(mode) {
     // changes and background maintenance. Never apply a cached PAC in the popup.
     const result = await sendMessageWithTimeout({ type: 'SET_PROXY_MODE', mode }, 10000, 'SET_PROXY_MODE');
     if (requestId !== modeRequestId) return;
-    if (!result || !result.success) {
+    if (!appliedOrInactive(result)) {
       const errors = { proxy_uncontrolled: 'popErrProxyControl', no_server: 'popErrAddServer', proxy_failed: 'popErrProxyApply', invalid_mode: 'popErrProxyApply' };
       operationFeedback(errors[result && result.error] || 'popModeApplyPending', true);
       return;
@@ -1143,7 +1175,7 @@ async function changeProxyRules(key, remove = false) {
     operationFeedback(remove ? 'popRuleRemoved' : 'popRuleSaved');
     checkDomainStatusWrapper(currentTabLoading);
     const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 2500, 'REFRESH_PROXY');
-    if (!result || !result.success) operationFeedback('popRuleApplyPending');
+    if (!appliedOrInactive(result)) operationFeedback('popRuleApplyPending');
   } catch (error) {
     operationFeedback(error.code === 'config_changed' ? 'popErrConfigChanged' : saved ? 'popRuleApplyPending' : 'popErrOperation', !saved);
     PSL.error('popup', 'Proxy rule operation failed', error);

@@ -71,6 +71,7 @@ function hasUnsavedConfigurationDrafts() {
 function setOperationStatus(id, message, kind = 'success') {
   const status = $('#' + id);
   if (!status) return;
+  if (feedbackTimers.has(id)) { clearTimeout(feedbackTimers.get(id)); feedbackTimers.delete(id); }
   status.textContent = message;
   status.className = 'operation-status ' + kind;
   status.hidden = !message;
@@ -153,7 +154,7 @@ function writeConfiguration(items, callback, options = {}) {
   // mutating allData arrays, which must never change the comparison baseline.
   const submitted = cloneConfigurationValue(items);
   const expectedKeys = new Set(Object.keys(submitted));
-  if (['autoSync', 'syncProvider', 'gitToken', 'davUrl', 'davUser', 'davPass'].some(key => expectedKeys.has(key))) {
+  if (['autoSync', 'cloudIncludePrivateUrl', 'syncProvider', 'gitToken', 'davUrl', 'davUser', 'davPass'].some(key => expectedKeys.has(key))) {
     expectedKeys.add('cloudAccountRevision');
   }
   for (const key of options.expectedKeys || []) expectedKeys.add(key);
@@ -184,7 +185,7 @@ function writeConfiguration(items, callback, options = {}) {
     unlockControls(controls);
     if (error) {
       PSL.error('options', 'Configuration write failed', error.code || 'storage_failed');
-      showToast(i18n(error.code === 'invalid_proxy_auth' ? 'authDenied' : error.code === 'config_changed' ? 'msgConfigurationChanged' : error.code === 'config_resetting' ? 'msgConfigurationBusy' : error.code === 'storage_timeout' ? 'msgStorageWriteTimeout' : 'msgStorageWriteFailed'), { kind: 'error', target: statusId });
+      showToast(i18n(error.code === 'dav_password_required' ? 'davPasswordRequired' : error.code === 'storage_quota' ? 'storageInsufficient' : ['invalid_proxy_auth', 'session_unavailable'].includes(error.code) ? 'authDenied' : error.code === 'config_changed' ? 'msgConfigurationChanged' : error.code === 'config_resetting' ? 'msgConfigurationBusy' : error.code === 'storage_timeout' ? 'msgStorageWriteTimeout' : 'msgStorageWriteFailed'), { kind: 'error', target: statusId });
       // A timed-out write may still commit. Lock further writes until reload.
       if (error.code === 'storage_timeout') enterDiagnosticReadOnlyMode('write timeout');
       if (error.code === 'config_changed') offerConfigurationReload(statusId);
@@ -200,7 +201,17 @@ function writeConfiguration(items, callback, options = {}) {
       allData[key] = cloneConfigurationValue(value);
       configurationBaseline[key] = cloneConfigurationValue(value);
     });
+    if (Number.isSafeInteger(committed.gfwSourceRevision)) {
+      allData.gfwSourceRevision = configurationBaseline.gfwSourceRevision = committed.gfwSourceRevision;
+    }
     if (expectedKeys.has('cloudAccountRevision') && Number.isSafeInteger(committed.cloudAccountRevision)) {
+      if (committed.cloudAccountRevision !== (configurationBaseline.cloudAccountRevision || 0)) {
+        allData.cloudSyncConflict = null;
+        if (!Object.hasOwn(submitted, 'cloudIncludePrivateUrl')) {
+          allData.cloudIncludePrivateUrl = configurationBaseline.cloudIncludePrivateUrl = false;
+          renderField('cloudIncludePrivateUrl', false, true);
+        }
+      }
       allData.cloudAccountRevision = configurationBaseline.cloudAccountRevision = committed.cloudAccountRevision;
     }
     if (submitted.serverList && Number.isSafeInteger(committed.proxyAuthRevision)) {
@@ -210,13 +221,20 @@ function writeConfiguration(items, callback, options = {}) {
         allData.serverList.some(server => ProxySwitchConfiguration.credentialMatches(server, entry)));
       if (change && !change.clear) {
         const { id, scheme, host, port } = allData.serverList.find(server => server.id === change.id);
-        entries.push({ id, scheme, host, port, username: change.username });
+        entries.push({ id, scheme, host, port, username: change.username, ...(change.sessionOnly && { sessionOnly: true }) });
       }
       allData.proxyCredentials = configurationBaseline.proxyCredentials = entries;
     }
     acknowledgeDrafts(submitted);
+    for (const key of ['gitToken', 'davPass']) {
+      if (Object.hasOwn(submitted, key) && !isDraft(key)) renderCloudSecret(key);
+    }
+    if (expectedKeys.has('cloudAccountRevision')) renderCloudChoice();
     if (options.statusId) setOperationStatus(statusId, i18n('msgSaved'));
     if (callback) Promise.resolve().then(callback).catch(error => PSL.error('options', 'Configuration completion failed', error));
+    if (callback && ['userRules', 'tempRules', 'userWhitelist'].some(key => Object.hasOwn(submitted, key))) {
+      void confirmRuleApplication('ruleOperationStatus');
+    }
   };
   const timer = setTimeout(() => finish({ code: 'storage_timeout' }), 8000);
   try {
@@ -228,6 +246,16 @@ function writeConfiguration(items, callback, options = {}) {
     });
   } catch (_) { finish({ code: 'storage_failed' }); }
   return true;
+}
+
+let ruleConfirmation = 0;
+async function confirmRuleApplication(statusId) {
+  const id = ++ruleConfirmation;
+  const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 8500, 'REFRESH_PROXY', { recordPerformance: false });
+  if (id !== ruleConfirmation || diagnosticReadOnlyMode) return;
+  if (!result?.success || ['pending', 'failed', 'external'].includes(result.applyState)) {
+    setOperationStatus(statusId, i18n(result?.applyState === 'external' ? 'popErrProxyControl' : 'applyUnconfirmed'), 'warning');
+  }
 }
 
 function commitConfiguration(items, statusId, options = {}) {
@@ -358,6 +386,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   
   // 2. 处理语言逻辑 (核心新增)
   const userLang = allData.appLanguage || 'auto';
+  document.documentElement.lang = String(userLang === 'auto' ? chrome.i18n.getUILanguage?.() || 'en' : userLang).replace('_', '-');
   if (userLang !== 'auto') {
     try {
       // 强制去 _locales 目录加载对应的 json 文件
@@ -394,6 +423,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     return;
   }
 
+  initApplyNotice();
   initServerModule();
   initRuleModule();
   if (globalThis.ProxySwitchRuleQuery) ProxySwitchRuleQuery.mount({ document, chrome, getConfiguration: readConfigurationSnapshot, t: i18n });
@@ -501,7 +531,8 @@ async function loadAllData() {
       // Never keep stored passwords in the form data, draft baselines or messages.
       if (allData.proxyCredentials) {
         allData.proxyCredentials = Array.isArray(allData.proxyCredentials) ? allData.proxyCredentials.filter(Boolean)
-          .map(({ id, scheme, host, port, username }) => ({ id, scheme, host, port, username })) : [];
+          .map(({ id, scheme, host, port, username, sessionKey }) => ({ id, scheme, host, port, username,
+            ...(sessionKey && { sessionOnly: true, expired: !username }) })) : [];
       }
       configurationBaseline = cloneConfigurationValue(allData);
       // A cloud restore may refresh committed values while another section has
@@ -520,7 +551,10 @@ async function loadAllData() {
     }, 1500);
 
     try {
-      chrome.storage.local.get(null, (items) => {
+      const fields = [...(globalThis.ProxySwitchConfigurationStore?.KEYS || []), 'proxyRuntimeStatus', 'proxyAuthRevision', 'proxyCredentials',
+        'cloudAccountRevision', 'cloudRestoreUndo', 'cloudSyncNeedsChoice', 'cloudSyncPending', 'cloudSyncConflict', 'cloudSyncFailure',
+        'lastSyncTime', 'gfwAutoUpdateStatus', 'gfwSourceRevision', 'errorLogVerbose'];
+      chrome.storage.local.get(fields, async (items) => {
         if (finished) return;
         if (chrome.runtime.lastError) {
           PSL.error('options', 'loadAllData failed', chrome.runtime.lastError.message);
@@ -528,6 +562,15 @@ async function loadAllData() {
           return;
         }
         PSL.perf('options', 'loadAllData storage.get', t0, null, 500);
+        const records = Array.isArray(items?.proxyCredentials) ? items.proxyCredentials : [];
+        const sessionRecords = records.filter(record => globalThis.ProxySwitchConfigurationStore?.isSessionKey(record?.sessionKey));
+        if (sessionRecords.length) {
+          // Keep only the username in the editor. An expired session must never
+          // be presented as a saved working password, or downgraded to local.
+          let entries = {};
+          try { entries = await chrome.storage.session.get(sessionRecords.map(record => record.sessionKey)); } catch (_) {}
+          for (const record of sessionRecords) record.username = entries[record.sessionKey]?.username || '';
+        }
         finish(items);
       });
     } catch (error) {
@@ -535,6 +578,33 @@ async function loadAllData() {
       finish({}, false);
     }
   });
+}
+
+function renderApplyNotice(status) {
+  const panel = $('#applyNotice');
+  if (!panel) return;
+  panel.hidden = !['pending', 'failed', 'external'].includes(status?.applyState);
+  $('#applyNoticeText').textContent = panel.hidden ? '' : i18n(status.applyState === 'external' ? 'popErrProxyControl' : 'applyUnconfirmed');
+  $('#retryApplyBtn').hidden = status?.applyState === 'external';
+}
+
+function initApplyNotice() {
+  renderApplyNotice(allData.proxyRuntimeStatus);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.proxyRuntimeStatus) return;
+    allData.proxyRuntimeStatus = changes.proxyRuntimeStatus.newValue;
+    renderApplyNotice(allData.proxyRuntimeStatus);
+    renderAutoGfwSettings();
+  });
+  $('#retryApplyBtn').onclick = async () => {
+    const button = $('#retryApplyBtn'); button.disabled = true;
+    try {
+      const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, applyIfPac: true }, 8500, 'REFRESH_PROXY');
+      const ok = result?.success && result.applyState === 'confirmed';
+      if (!ok) renderApplyNotice({ applyState: 'failed' });
+      showToast(i18n(ok ? 'applyConfirmed' : 'applyUnconfirmed'), { kind: ok ? 'success' : 'warning' });
+    } finally { button.disabled = false; }
+  };
 }
 
 function renderAll() {
@@ -551,10 +621,11 @@ function renderAll() {
     gfwInput.style.display = 'block'; 
   }
   
-  renderField('gitToken', allData.gitToken);
+  renderCloudSecret('gitToken');
   renderField('davUrl', allData.davUrl);
   renderField('davUser', allData.davUser);
-  renderField('davPass', allData.davPass);
+  renderCloudSecret('davPass');
+  renderField('cloudIncludePrivateUrl', allData.cloudIncludePrivateUrl === true, true);
   
   renderField('syncProvider', allData.syncProvider || 'github');
   renderField('autoSync', allData.autoSync || false, true);
@@ -610,7 +681,7 @@ function initServerModule() {
       try {
         setOperationStatus('fallbackOperationStatus', i18n('msgFallbackApplying').replace('%CHOICE%', choice), 'working');
         const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 8000, 'REFRESH_PROXY', { recordPerformance: false });
-        const confirmed = !!(result?.success && result.mode && result.proxyFallbackDirect === value);
+        const confirmed = !!(result?.success && result.mode && result.proxyFallbackDirect === value && !['failed', 'pending', 'external'].includes(result.applyState));
         const applied = confirmed && result.mode === 'pac_script' && result.levelOfControl === 'controlled_by_this_extension';
         setOperationStatus('fallbackOperationStatus', i18n(!confirmed ? 'msgFallbackApplyPending' : applied ? 'msgFallbackApplied' : 'msgFallbackInactive').replace('%CHOICE%', choice), confirmed ? 'success' : 'warning');
       } finally { finish(); }
@@ -755,7 +826,7 @@ function renderServerList() {
     select.appendChild(name); select.appendChild(address);
     if (savedProxyAuth(srv)) {
       const marker = document.createElement('span'); marker.className = 'server-auth';
-      marker.textContent = i18n('authSaved'); select.appendChild(marker);
+      marker.textContent = i18n(savedProxyAuth(srv)?.expired ? 'authSessionExpired' : 'authSaved'); select.appendChild(marker);
     }
     select.onclick = () => activateServer(srv.id);
     const actions = document.createElement('div');
@@ -780,7 +851,8 @@ async function confirmServerChange(id, selection = false) {
   const version = ++serverFeedbackVersion;
   const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', verifyServer: true, serverId: id }, 8000, 'REFRESH_PROXY', { recordPerformance: false });
   if (version !== serverFeedbackVersion || allData.activeServerId !== id) return;
-  const applied = result?.success && result.levelOfControl === 'controlled_by_this_extension' && ['fixed_servers', 'pac_script'].includes(result.mode);
+  const applied = result?.success && !['pending', 'failed', 'external'].includes(result.applyState) &&
+    result.levelOfControl === 'controlled_by_this_extension' && ['fixed_servers', 'pac_script'].includes(result.mode);
   const inactive = result?.success && ['direct', 'system'].includes(result.mode);
   showToast(i18n(applied && selection ? 'msgSwitchServer' : applied || inactive ? 'msgSaved' : 'popServerApplyPending'),
     { kind: applied || inactive ? 'success' : 'warning', target: 'serverOperationStatus' });
@@ -807,7 +879,9 @@ function renderProxyAuthFields() {
   $('#proxyAuthFields').hidden = !enabled;
   $('#proxyAuthHttp').hidden = protocol !== 'HTTP';
   $('#proxyAuthSocks').hidden = supported;
-  $('#proxyAuthKeep').hidden = !saved;
+  $('#proxyAuthKeep').hidden = !saved || saved.expired;
+  $('#sessionExpired').hidden = !saved?.expired;
+  $('#editAuthSession').disabled = !chrome.storage.session;
   $('#proxyAuthClear').hidden = !saved || enabled;
   if (!enabled) $('#editAuthPassword').value = '';
 }
@@ -845,6 +919,7 @@ function openServerEdit(id) {
   }
   const saved = savedProxyAuth(configurationBaseline.serverList?.find(server => server.id === id));
   $('#editAuthEnabled').checked = !!saved;
+  $('#editAuthSession').checked = !!saved?.sessionOnly;
   $('#editAuthUser').value = saved?.username || '';
   $('#editAuthPassword').value = '';
   renderProxyAuthFields();
@@ -902,19 +977,24 @@ async function saveServer() {
   const submittedGeneration = serverEditGeneration;
   const submittedForm = serverInputs.map(id => $('#' + id).value);
   const checked = $('#editAuthEnabled').checked;
-  const unchanged = () => checked === $('#editAuthEnabled').checked &&
+  const sessionOnly = !!$('#editAuthSession').checked;
+  const unchanged = () => sessionOnly === !!$('#editAuthSession').checked && checked === $('#editAuthEnabled').checked &&
     submittedForm.every((value, index) => value === $('#' + serverInputs[index]).value);
   const saved = savedProxyAuth(configurationBaseline.serverList?.find(server => server.id === newSrv.id));
   let proxyAuth;
   if (checked && ['HTTP', 'HTTPS'].includes(newSrv.scheme)) {
     const username = $('#editAuthUser').value;
     const password = $('#editAuthPassword').value;
-    const keep = !password && ProxySwitchConfiguration.credentialMatches(newSrv, saved) && username === saved.username;
+    if (saved && !!saved.sessionOnly !== sessionOnly && !password) {
+      showToast(i18n('authStorageChange'), { kind: 'error', target: 'serverOperationStatus' });
+      $('#editAuthPassword').focus(); return;
+    }
+    const keep = !password && !saved?.expired && ProxySwitchConfiguration.credentialMatches(newSrv, saved) && username === saved.username;
     if (!keep && !ProxySwitchConfiguration.validProxyLogin(username, password)) {
       showToast(i18n('authInvalid'), { kind: 'error', target: 'serverOperationStatus' });
       $(!username.trim() || username.includes(':') ? '#editAuthUser' : '#editAuthPassword').focus(); return;
     }
-    if (!keep) proxyAuth = { id: newSrv.id, username, password };
+    if (!keep) proxyAuth = { id: newSrv.id, username, password, ...(sessionOnly && { sessionOnly }) };
     proxyAuthPrompt = true;
     const granted = await requestProxyAuth();
     proxyAuthPrompt = false;
@@ -951,7 +1031,36 @@ function deleteServer(id) {
   }, { statusId: 'serverOperationStatus' });
 }
 
+async function reviewLegacyRules() {
+  const type = currentRuleType;
+  if (activeRuleEditor || ruleAnnotationsUI?.hasDraft()) return showToast(i18n('msgDraftsUnsaved'));
+  const list = configurationBaseline[type] || [];
+  const legacy = list.filter(rule => typeof rule === 'string' && rule.startsWith('.'));
+  if (!legacy.length) return;
+  const normalize = rule => rule.replace(/^\./, '');
+  const changed = ProxySwitchConfiguration.validateRules(list.map(normalize), { allowWildcards: type === 'userRules' });
+  const opposite = type === 'userWhitelist' ? 'userRules' : 'userWhitelist';
+  const prepared = prepareRuleConflicts();
+  const conflicts = legacy.filter(rule => findRuleConflicts(normalize(rule), type, prepared, { limit: 1 }).length).length;
+  const lines = [i18n('legacyDotWarn').replace('%COUNT%', legacy.length),
+    i18n('msgImportPreview').replace('%NEW%', legacy.length).replace('%DUPLICATES%', list.length - changed.length).replace('%CONFLICTS%', conflicts),
+    ...legacy.slice(0, 8).map(rule => rule + ' → ' + normalize(rule))];
+  if (!await confirmConfiguration(i18n('legacyDot'), lines, 'btnConfirmImport')) return;
+  if (list !== configurationBaseline[type] || type !== currentRuleType) return showToast(i18n('msgImportPreviewStale'));
+  const items = { [type]: changed };
+  const annotations = configurationBaseline.ruleAnnotations;
+  const legacySet = new Set(legacy);
+  if (annotations?.entries?.some(entry => entry.type === type && legacySet.has(entry.rule))) {
+    const updated = annotations.entries.map(entry => entry.type === type ? { ...entry, rule: normalize(entry.rule) } : entry);
+    // Do not silently merge two notes, even if the domains would collapse.
+    try { items.ruleAnnotations = ProxySwitchConfiguration.validateRuleAnnotations({ ...annotations, entries: updated }); }
+    catch (_) { return showToast(i18n('legacyNoteConflict'), { kind: 'error', target: 'ruleOperationStatus' }); }
+  }
+  writeConfiguration(items, () => { ruleUndo = null; $('#ruleUndoBtn').hidden = true; renderRuleList(); }, { statusId: 'ruleOperationStatus', expectedKeys: [opposite, 'ruleAnnotations'] });
+}
+
 function initRuleModule() {
+  $('#legacyDotBtn').onclick = reviewLegacyRules;
   if (globalThis.ProxySwitchRuleAnnotationsUI) {
     ruleAnnotationsUI = ProxySwitchRuleAnnotationsUI.create({
       readConfig: () => allData, t: i18n,
@@ -1004,23 +1113,32 @@ function initRuleModule() {
   };
   $('#ruleFile').onchange = (e) => {
     const file = e.target.files[0]; if (!file) return;
+    const importType = currentRuleType;
+    if (file.size > 8 * 1024 * 1024) { e.target.value = ''; alert(i18n('importTooLarge')); return; }
     const reader = new FileReader();
     reader.onload = async (ev) => {
       try {
         const data = JSON.parse(ev.target.result);
-        const type = currentRuleType;
-        const rules = ProxySwitchConfiguration.validateRules(data, { allowWildcards: type === 'userRules' });
+        const type = importType;
+        if (type !== currentRuleType) return showToast(i18n('msgImportPreviewStale'));
+        const validated = ProxySwitchConfiguration.validateRules(data, { allowWildcards: type === 'userRules' });
+        const dotted = validated.filter(rule => rule.startsWith('.'));
+        const rules = [...new Set(validated.map(rule => rule.replace(/^\./, '')))];
         const existing = ProxySwitchConfiguration.validateRules(allData[type] || [], { allowWildcards: type === 'userRules' });
         const otherType = type === 'userWhitelist' ? 'userRules' : 'userWhitelist';
         const oppositeBefore = JSON.stringify(allData[otherType] || []);
-        const additions = rules.filter(rule => !existing.includes(rule));
+        const known = new Set(existing);
+        const additions = rules.filter(rule => !known.has(rule));
+        if (known.size + additions.length > 100000) return alert(i18n('importTooLarge'));
         const duplicateCount = data.length - additions.length;
         const conflictRules = prepareRuleConflicts();
         // Import counts only need to know whether each new rule overlaps. Reuse
         // the manual-rule maps for the batch; subscriptions cannot conflict here.
         const conflicts = additions.filter(rule => findRuleConflicts(rule, type, conflictRules, { limit: 1 }).length).length;
         const text = i18n('msgImportPreview').replace('%NEW%', additions.length).replace('%DUPLICATES%', duplicateCount).replace('%CONFLICTS%', conflicts);
-        if (!(await confirmConfiguration(i18n('titleImportPreview'), [text, i18n('txtImportConflictHint')], 'btnConfirmImport'))) return;
+        const lines = [i18n('importRows').replace('%COUNT%', data.length), text, i18n('txtImportConflictHint')];
+        if (dotted.length) lines.push(i18n('importDot').replace('%COUNT%', dotted.length), ...dotted.slice(0, 5).map(rule => rule + ' → ' + rule.slice(1)));
+        if (!(await confirmConfiguration(i18n('titleImportPreview'), lines, 'btnConfirmImport'))) return;
         if (!additions.length) { showToast(i18n('msgImportNoChanges')); return; }
         // Re-read after confirmation; another extension page can edit rules meanwhile.
         const fresh = await readConfigurationSnapshot();
@@ -1034,7 +1152,7 @@ function initRuleModule() {
         const merged = [...new Set([...latest, ...rules])];
         writeConfiguration({ [type]: merged }, () => {
           renderRuleList(); showToast(i18n('msgImportCount').replace('%COUNT%', merged.length - latest.length), { target: 'ruleOperationStatus' });
-        });
+        }, { statusId: 'ruleOperationStatus' });
       } catch (e) {
         // JSON parser messages may echo fragments of the imported rule file.
         PSL.error('options', 'Rule import parse failed', {
@@ -1057,7 +1175,7 @@ function readConfigurationSnapshot() {
     let done = false;
     const finish = value => { if (done) return; done = true; clearTimeout(timer); resolve(value); };
     const timer = setTimeout(() => { showToast(i18n('msgStorageReadOnlyMode'), { kind: 'error' }); finish(null); }, 1500);
-    const fields = ['serverList', 'activeServerId', 'userRules', 'userWhitelist', 'tempRules', 'gfwDomains', 'diagnosticTrial'];
+    const fields = ['serverList', 'activeServerId', 'userRules', 'userWhitelist', 'tempRules', 'gfwDomains', 'diagnosticTrial', 'proxyFallbackDirect', 'proxyRuntimeStatus'];
     try { chrome.storage.local.get(fields, value => {
       if (chrome.runtime.lastError) { showToast(i18n('msgStorageReadOnlyMode'), { kind: 'error' }); finish(null); }
       else finish(value || {});
@@ -1132,6 +1250,7 @@ function checkConflict(domain) {
 }
 
 function renderRuleList() {
+  $('#legacyDotBtn').hidden = !(allData[currentRuleType] || []).some(rule => typeof rule === 'string' && rule.startsWith('.'));
   if (activeRuleEditor || ruleAnnotationsUI && ruleAnnotationsUI.hasDraft()) return;
   const list = Array.isArray(allData[currentRuleType]) ? allData[currentRuleType].filter(rule => typeof rule === 'string') : [];
   const keyword = $('#ruleSearch').value.trim().toLowerCase();
@@ -1318,7 +1437,8 @@ function renderAutoGfwSettings() {
   $('#autoGfwLastCheck').textContent = format(status.checkedAt);
   $('#autoGfwNextCheck').textContent = enabled ? format(status.nextCheckAt) : i18n('autoGfwOff');
   const key = ({ checking: 'autoGfwChecking', updated: 'autoGfwUpdated', unchanged: 'autoGfwUnchanged', review_required: 'autoGfwReviewRequired', failed: 'autoGfwFailed', disabled: 'autoGfwDisabled' })[status.result];
-  $('#autoGfwStatus').textContent = i18n(key || (enabled ? 'autoGfwScheduled' : 'autoGfwDisabled'));
+  const issue = status.error === 'storage_quota' ? 'storageInsufficient' : status.error === 'proxy_failed' && !['confirmed', 'inactive'].includes(allData.proxyRuntimeStatus?.applyState) ? 'applyUnconfirmed' : null;
+  $('#autoGfwStatus').textContent = i18n(issue || key || (enabled ? 'autoGfwScheduled' : 'autoGfwDisabled'));
   if (!autoGfwPending && !diagnosticReadOnlyMode && !controlLocks.has($('#autoGfwCheckBtn'))) $('#autoGfwCheckBtn').disabled = !enabled;
 }
 
@@ -1492,9 +1612,10 @@ function initGfwModule() {
       $('#gfwContentBox').value = allData.gfwDomains.join('\n');
       $('#gfwContentBox').dataset.lastVer = allData.lastUpdate;
     }
-    showToast(i18n(preview.kind === 'restore' ? 'subRestored' : 'msgUpdateSuccess').replace('%COUNT%', items.ruleCount), { target: 'gfwOperationStatus' });
-    PSL.checkpoint('options', 'subscription_apply', { result: 'success', action: preview.kind, count: items.ruleCount });
-    sendMessageWithTimeout({ type: 'REFRESH_PROXY' }, 2000, 'REFRESH_PROXY').then(() => {});
+    const result = await sendMessageWithTimeout({ type: 'REFRESH_PROXY', applyIfPac: true }, 8500, 'REFRESH_PROXY');
+    const pending = !result?.success || ['failed', 'pending', 'external'].includes(result.applyState);
+    showToast(i18n(pending ? 'applyUnconfirmed' : preview.kind === 'restore' ? 'subRestored' : 'msgUpdateSuccess').replace('%COUNT%', items.ruleCount), { kind: pending ? 'warning' : 'success', target: 'gfwOperationStatus' });
+    PSL.checkpoint('options', 'subscription_apply', { result: pending ? 'pending' : 'success', action: preview.kind, count: items.ruleCount });
   };
 
   const toggleBtn = $('#toggleGfwPreviewBtn');
@@ -1535,11 +1656,14 @@ async function saveGfwSource(value = $('#gfwUrlInput').value.trim()) {
   if (configurationBaseline.gfwDomains?.length && configurationBaseline.gfwAppliedUrl === undefined) {
     items.gfwAppliedUrl = ProxySwitchSubscriptions.appliedUrl(configurationBaseline);
   }
-  return commitConfiguration(items, 'gfwOperationStatus', { expectedKeys: ['gfwDomains', 'gfwAppliedUrl'] });
+  const saved = await commitConfiguration(items, 'gfwOperationStatus', { expectedKeys: ['gfwDomains', 'gfwAppliedUrl'] });
+  if (saved) updateGfwStatus(allData.ruleCount, allData.lastUpdate);
+  return saved;
 }
 
 function updateGfwStatus(c, t) { 
-    $('#gfwStatus').textContent = c ? i18n("statusCached").replace('%COUNT%', c).replace('%TIME%', t) : i18n("statusNotLoaded"); 
+    const mismatch = c && allData.gfwlistUrl && ProxySwitchSubscriptions.appliedUrl(allData) !== allData.gfwlistUrl;
+    $('#gfwStatus').textContent = mismatch ? i18n('cacheMismatch') : c ? i18n("statusCached").replace('%COUNT%', c).replace('%TIME%', t) : i18n("statusNotLoaded");
     let previous = null;
     try { previous = ProxySwitchConfiguration.validateGfwPrevious(allData.gfwPrevious); } catch (_) {}
     $('#restoreGfwBtn').hidden = !previous;
@@ -1555,7 +1679,12 @@ function renderGfwPreview() {
   if (!preview) return;
   const diff = preview.diff;
   $('#gfwUpdatePreviewTitle').textContent = i18n(preview.kind === 'restore' ? 'subRestoreTitle' : 'subPreviewTitle');
-  $('#gfwUpdatePreviewSource').textContent = preview.url || i18n('subUnknownSource');
+  let displaySource = i18n('subUnknownSource');
+  if (preview.url) {
+    const url = new URL(preview.url);
+    displaySource = url.origin + (url.pathname === '/' || /^\/[a-zA-Z]{1,8}$/.test(url.pathname) ? url.pathname : '/…') + (url.search || url.hash ? ' …' : '');
+  }
+  $('#gfwUpdatePreviewSource').textContent = displaySource;
   $('#gfwUpdateSummary').textContent = i18n('subSummary').replace('%BEFORE%', diff.before).replace('%AFTER%', diff.after)
     .replace('%ADDED%', diff.added).replace('%REMOVED%', diff.removed).replace('%UNCHANGED%', diff.unchanged);
   const stats = preview.stats;
@@ -1580,9 +1709,21 @@ function renderGfwPreview() {
   $('#gfwUpdatePreview').hidden = false;
 }
 
+function renderCloudSecret(key) {
+  if (isDraft(key)) return;
+  renderField(key, '');
+  $('#' + key).placeholder = allData[key] ? i18n('cloudKeepSecret') : '';
+}
+
 function initSyncModule() {
   ['gitToken', 'davUrl', 'davUser', 'davPass', 'syncProvider'].forEach(id => bindDraft(id, id));
   bindDraft('autoSync', 'autoSync', true);
+  bindDraft('cloudIncludePrivateUrl', 'cloudIncludePrivateUrl', true);
+  $('#clearCloudSecretBtn').onclick = async () => {
+    if (cloudOperationPending || configurationWritePending || Object.keys(readSyncDrafts()).length) return showToast(i18n('msgDraftsUnsaved'));
+    const key = allData.syncProvider === 'webdav' ? 'davPass' : 'gitToken';
+    if (allData[key] && confirm(i18n('cloudClearWarn'))) await commitConfiguration({ [key]: '', autoSync: false }, 'cloudOperationStatus').then(ok => { if (ok) renderAll(); });
+  };
   $('#syncProvider').onchange = switchSyncPanel;
   // Blur must not start a save and disable the upload/restore button between
   // pointerdown and click. These fields remain drafts until explicit save or
@@ -1595,46 +1736,69 @@ function initSyncModule() {
   };
   
   const upload = () => runCloudOperation(async () => {
+    const conflict = allData.cloudSyncConflict;
+    const accountRevision = configurationBaseline.cloudAccountRevision || 0;
+    if ((conflict || allData.cloudSyncNeedsChoice && allData.autoSync || allData.cloudSyncPending?.paused) && !await confirmConfiguration(i18n('cloudOverwrite'), [i18n('cloudOverwriteWarn')], 'cloudOverwrite')) {
+      setOperationStatus('cloudOperationStatus', i18n('msgCloudCanceled'), 'warning'); return;
+    }
     showToast(i18n('msgUploading'));
-    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD', accountRevision: configurationBaseline.cloudAccountRevision || 0 });
+    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD', accountRevision, ...(conflict && { conflictId: conflict.id }) });
     if (!result) return;
     if (result.time) updateSyncUI(result.time);
     showToast(i18n('msgUploadSuccess'), { target: 'cloudOperationStatus' });
   });
   const restore = () => runCloudOperation(async () => {
     showToast(i18n('msgDownloadingBg'));
-    const preview = await cloudRequest({ type: 'MANUAL_SYNC_PREVIEW' });
+    const accountRevision = configurationBaseline.cloudAccountRevision || 0;
+    const preview = await cloudRequest({ type: 'MANUAL_SYNC_PREVIEW', accountRevision });
     if (!preview) return;
     const labels = { userRules: 'selUserRules', userWhitelist: 'selUserWhitelist', serverList: 'menuServer', activeServerId: 'lblActiveServer', gfwlistUrl: 'lblGfwUrl', proxyFallbackDirect: 'lblProxyFallback', ruleAnnotations: 'ruleAnnotationBackupLabel' };
     const lines = (preview.summary && preview.summary.fields || []).map(field => {
       let line = i18n(labels[field.key] || 'lblConfigurationField');
       if (typeof field.count === 'number') line += ': ' + (typeof field.previousCount === 'number' ? field.previousCount + ' → ' : '') + field.count;
       else line += ': ' + i18n('txtRestoreFieldReplace');
+      if (Number.isInteger(field.added)) line += ' · ' + i18n('restoreDiff').replace('%ADD%', field.added).replace('%REMOVE%', field.removed).replace('%CHANGE%', field.changed);
+      if (field.key === 'proxyFallbackDirect' && preview.summary.fallback) {
+        const policy = value => i18n(value ? 'optAllowDirectFallback' : 'optFailProxyConnection');
+        line = i18n('lblProxyFallback') + ': ' + policy(preview.summary.fallback.before) + ' → ' + policy(preview.summary.fallback.after);
+      }
       if (field.clears) line += ' — ' + i18n('txtRestoreClears');
       return line;
     });
+    const summary = preview.summary || {};
+    if (summary.activeServerChanged) lines.push('⚠ ' + i18n('restoreActiveServer'));
+    if (summary.sourceChanged) lines.push('⚠ ' + i18n('restoreSource'));
+    if (summary.credentialsCleared) lines.push('⚠ ' + i18n('restoreCredentials').replace('%COUNT%', summary.credentialsCleared));
+    if (summary.pendingFields?.length) lines.push(i18n('cloudHeld'));
     lines.push('', i18n('txtRestoreScope'), i18n('txtRestoreUndoHint'));
     if (!(await confirmConfiguration(i18n('titleRestorePreview'), lines))) {
       setOperationStatus('cloudOperationStatus', i18n('msgCloudCanceled'), 'warning'); return;
     }
-    const result = await cloudRequest({ type: 'MANUAL_SYNC_DOWNLOAD', previewId: preview.previewId });
+    const result = await cloudRequest({ type: 'MANUAL_SYNC_DOWNLOAD', previewId: preview.previewId, accountRevision });
     if (!result) return;
     await loadAllData(); renderAll();
     showToast(i18n(result.applyPending ? 'msgRestoreApplyPending' : 'msgDownloadSuccess'), { kind: result.applyPending ? 'warning' : 'success', target: 'cloudOperationStatus' });
   });
   const undo = $('#cloudUndoBtn');
-  const undoRestore = () => runCloudOperation(async () => {
+  const undoRestore = (receiptId, accountRevision) => runCloudOperation(async () => {
     if (!(await confirmConfiguration(i18n('titleRestoreUndo'), [i18n('txtRestoreUndoConfirm')], 'btnConfirmUndo'))) {
       setOperationStatus('cloudOperationStatus', i18n('msgCloudCanceled'), 'warning'); return;
     }
-    const result = await cloudRequest({ type: 'MANUAL_SYNC_UNDO' });
+    const result = await cloudRequest({ type: 'MANUAL_SYNC_UNDO', receiptId, accountRevision });
     if (!result) return;
     await loadAllData(); renderAll();
     showToast(i18n(result.applyPending ? 'msgRestoreApplyPending' : 'msgRestoreUndoSuccess'), { kind: result.applyPending ? 'warning' : 'success', target: 'cloudOperationStatus' });
   });
+  $('#compareCloudBtn').onclick = () => startCloudAction(restore);
+  $('#overwriteCloudBtn').onclick = () => startCloudAction(upload);
   $('#cloudUploadBtn').onclick = () => startCloudAction(upload);
   $('#cloudDownloadBtn').onclick = () => startCloudAction(restore);
-  if (undo) undo.onclick = () => startCloudAction(undoRestore);
+  if (undo) undo.onclick = () => {
+    const receipt = allData.cloudRestoreUndo;
+    const receiptId = receipt?.id || (receipt?.createdAt ? 'legacy:' + receipt.createdAt : '');
+    const accountRevision = configurationBaseline.cloudAccountRevision || 0;
+    return startCloudAction(() => undoRestore(receiptId, accountRevision));
+  };
   const retry = $('#cloudRetryBtn');
   if (retry) retry.onclick = () => lastCloudAction && lastCloudAction();
   chrome.storage.onChanged.addListener(refreshCloudMetadata);
@@ -1647,13 +1811,25 @@ function startCloudAction(action) {
 }
 
 function renderCloudChoice() {
+  const conflict = allData.cloudSyncConflict;
+  $('#cloudConflictBox').hidden = !conflict;
+  $('#overwriteCloudBtn').hidden = !!conflict?.version?.unknown;
+  const health = $('#cloudHealth');
+  const message = allData.cloudSyncPending?.paused ? 'cloudHeld' : allData.cloudSyncFailure && allData.cloudSyncPending ? 'cloudRetryLater' :
+    allData.cloudSyncPending ? 'cloudPending' : allData.lastSyncTime ? 'cloudFresh' : '';
+  health.hidden = !message || !!conflict;
+  health.textContent = message ? i18n(message) : '';
+  $('#clearCloudSecretBtn').hidden = !allData[allData.syncProvider === 'webdav' ? 'davPass' : 'gitToken'];
   const notice = $('#cloudChoiceNotice');
   if (notice) notice.hidden = !(allData.autoSync && allData.cloudSyncNeedsChoice);
 }
 
 function refreshCloudMetadata(changes, area) {
   if (area !== 'local') return;
-  if (changes.cloudSyncNeedsChoice || changes.autoSync) {
+  for (const key of ['cloudSyncConflict', 'cloudSyncPending', 'cloudSyncFailure']) {
+    if (changes[key]) allData[key] = changes[key].newValue;
+  }
+  if (changes.cloudSyncNeedsChoice || changes.autoSync || changes.cloudSyncConflict || changes.cloudSyncPending || changes.cloudSyncFailure) {
     if (changes.cloudSyncNeedsChoice) allData.cloudSyncNeedsChoice = changes.cloudSyncNeedsChoice.newValue;
     if (changes.autoSync) allData.autoSync = changes.autoSync.newValue;
     renderCloudChoice();
@@ -1664,7 +1840,7 @@ function refreshCloudMetadata(changes, area) {
     const time = changes.lastSyncTime.newValue;
     if (time === undefined) delete allData.lastSyncTime;
     else allData.lastSyncTime = time;
-    updateSyncUI(time || '');
+    updateSyncUI(time || ''); renderCloudChoice();
   }
   if (Object.prototype.hasOwnProperty.call(changes, 'cloudRestoreUndo')) {
     const value = changes.cloudRestoreUndo.newValue;
@@ -1723,7 +1899,7 @@ async function cloudRequest(message) {
   }
   const code = result && (result.timeout ? 'timeout' : result.error) || 'internal_error';
   const keys = {
-    config_changed: 'msgConfigurationChanged',
+    config_changed: 'msgConfigurationChanged', cloud_conflict: 'cloudConflict',
     invalid_backup: 'msgInvalidBackup', unsupported_backup_version: 'msgUnsupportedBackupVersion',
     preview_expired: 'msgRestorePreviewExpired', restore_modified: 'msgRestorePreviewStale',
     undo_unavailable: 'msgRestoreUndoUnavailable', invalid_rules: 'msgInvalidRules', invalid_server: 'msgInvalidServer',
@@ -1749,7 +1925,7 @@ function updateSyncUI(time) {
 }
 
 function readSyncDrafts() {
-  const fields = ['syncProvider', 'autoSync', 'gitToken', 'davUrl', 'davUser', 'davPass'];
+  const fields = ['syncProvider', 'autoSync', 'cloudIncludePrivateUrl', 'gitToken', 'davUrl', 'davUser', 'davPass'];
   return Object.fromEntries(fields.filter(isDraft).map(id => [formDrafts.get(id).key, formDrafts.get(id).read()]));
 }
 

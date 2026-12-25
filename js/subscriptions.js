@@ -4,7 +4,7 @@
   const configuration = root.ProxySwitchConfiguration || (typeof require === 'function' ? require('./configuration.js') : null);
   const MAX_BYTES = 4 * 1024 * 1024;
   const MAX_LINES = 200000;
-  const KEYS = ['gfwDomains', 'ruleCount', 'lastUpdate', 'gfwlistUrl', 'gfwAppliedUrl', 'gfwPrevious'];
+  const KEYS = ['gfwDomains', 'ruleCount', 'lastUpdate', 'gfwlistUrl', 'gfwAppliedUrl', 'gfwPrevious', 'gfwSourceRevision'];
   const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
   const clone = value => JSON.parse(JSON.stringify(value));
   function fail(code) { const error = new Error(code); error.code = code; throw error; }
@@ -84,7 +84,7 @@
     }
     for (const domain of previous) if (!next.has(domain)) { removed++; if (removedExamples.length < 5) removedExamples.push(domain); }
     return { before: previous.size, after: next.size, added, removed, unchanged, addedExamples, removedExamples,
-      largeDecrease: previous.size >= 20 && next.size < previous.size * 0.5 };
+      largeDecrease: previous.size >= 3 && next.size < previous.size * 0.5 };
   }
   function capture(data) {
     return Object.fromEntries(KEYS.map(key => [key, own(data, key) ? { exists: true, value: clone(data[key]) } : { exists: false }]));
@@ -126,6 +126,32 @@
       gfwPrevious: before.length ? { version: 1, domains: before, url: previousUrl,
         lastUpdate: typeof data.lastUpdate === 'string' ? data.lastUpdate.slice(0, 200) : '', createdAt: now } : null };
   }
+  // Estimate the replacement, not total usage + both copies. The existing
+  // rollback list remains intact when a proposed update would exceed quota.
+  async function preflight(chrome, items) {
+    const storage = chrome.storage.local;
+    if (!Array.isArray(items.gfwDomains) || !storage.getBytesInUse || !storage.QUOTA_BYTES) return;
+    const size = keys => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Object.assign(new Error('storage_timeout'), { code: 'storage_timeout' })), 2000);
+      try {
+        storage.getBytesInUse(keys, count => {
+          clearTimeout(timer);
+          if (chrome.runtime.lastError || !Number.isSafeInteger(count) || count < 0) reject(Object.assign(new Error('storage_failed'), { code: 'storage_failed' }));
+          else resolve(count);
+        });
+      } catch (error) { clearTimeout(timer); reject(error); }
+    });
+    const [total, replacing] = await Promise.all([size(null), size(Object.keys(items))]);
+    const encoder = new TextEncoder();
+    const incoming = Object.entries(items).reduce((sum, [key, value]) => sum + encoder.encode(key + JSON.stringify(value)).length, 0);
+    const estimate = total - replacing + incoming + 4096;
+    if (estimate + 1024 * 1024 <= storage.QUOTA_BYTES && incoming < 512 * 1024) return;
+    // The PAC is derived data. Drop it in the same transaction as both lists,
+    // never as a separate "make room" write that could outlive a failed save.
+    const replaced = await size([...Object.keys(items), 'pacScriptData', 'pacCacheCompact']);
+    if (total - replaced + incoming + 4096 > storage.QUOTA_BYTES) fail('storage_quota');
+    return { pacScriptData: null, pacCacheCompact: true };
+  }
   async function readResponse(response) {
     const header = response.headers && response.headers.get('content-length');
     if (header && /^\d+$/.test(header) && Number(header) > MAX_BYTES) fail('too_large');
@@ -149,7 +175,7 @@
     } catch (error) { try { await reader.cancel(); } catch (_) {} throw error; }
     finally { reader.releaseLock(); }
   }
-  const api = { MAX_BYTES, MAX_LINES, KEYS, parse, diff, capture, same, stage, appliedUrl, mutation, readResponse };
+  const api = { MAX_BYTES, MAX_LINES, KEYS, parse, diff, capture, same, stage, appliedUrl, mutation, preflight, readResponse };
   root.ProxySwitchSubscriptions = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

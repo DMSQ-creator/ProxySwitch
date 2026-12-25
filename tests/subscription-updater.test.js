@@ -470,3 +470,26 @@ test('automatic update from a different saved source keeps the old cache tied to
   assert.equal(f.data.gfwAutoUpdateStatus.result, 'updated');
   assert.ok(!JSON.stringify(f.data.gfwAutoUpdateStatus).includes('https:'));
 });
+
+test('19 to 1 requires manual review; proxy failures are separate from download progress', async t => {
+  const domains = Array.from({ length: 19 }, (_, i) => `page${i}.example`);
+  const f = fixture(t, { gfwDomains: domains, ruleCount: domains.length }); await f.service.ready;
+  f.state.body = domains[0];
+  assert.equal((await f.check()).status.result, 'review_required');
+  assert.deepEqual(f.data.gfwDomains, domains);
+  f.state.body = [...domains, 'addition.example'].join('\n');
+  f.state.refreshError = new Error('not for export');
+  const result = await f.check();
+  assert.equal(result.status.result, 'updated'); assert.equal(result.status.error, 'proxy_failed');
+  assert.equal(f.data.gfwAutoUpdateStatus.error, 'proxy_failed');
+  assert.doesNotMatch(JSON.stringify(result), /not for export/);
+});
+
+test('preflight includes total usage and the rollback snapshot without deleting the previous list', async t => {
+  const f = fixture(t); await f.service.ready;
+  f.chrome.storage.local.QUOTA_BYTES = 10485760;
+  f.chrome.storage.local.getBytesInUse = (keys, done) => done(keys ? 100 : 10485600);
+  assert.equal((await f.check()).status.error, 'storage_quota');
+  assert.deepEqual(f.data.gfwDomains, ['keep.example', 'old.example']);
+  assert.equal(f.state.refreshes, 0);
+});

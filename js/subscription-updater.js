@@ -63,7 +63,7 @@
       }
       if (typeof value.sourceKey === 'string' && /^[a-f0-9-]{1,64}$/.test(value.sourceKey)) clean.sourceKey = value.sourceKey;
       if (INTERVALS.includes(value.intervalHours)) clean.intervalHours = value.intervalHours;
-      if (['network_failed', 'timeout', 'http_failed', 'empty_list', 'too_large', 'too_many_lines', 'html_response', 'invalid_encoding', 'interrupted', 'invalid_source', 'storage_failed'].includes(value.error)) clean.error = value.error;
+      if (['network_failed', 'timeout', 'http_failed', 'empty_list', 'too_large', 'too_many_lines', 'html_response', 'invalid_encoding', 'interrupted', 'invalid_source', 'storage_failed', 'storage_quota', 'proxy_failed'].includes(value.error)) clean.error = value.error;
       return clean;
     }
     function reply(data) {
@@ -199,11 +199,16 @@
           lastSuccessAt: review ? oldStatus(data).lastSuccessAt || 0 : now() };
         const items = review || !changed ? { [STATUS]: status } : { ...subscriptions.mutation(preview, data, now()), [STATUS]: status };
         if (!valid(token)) return reply(data);
+        if (changed && !review) {
+          items.gfwSourceRevision = (data.gfwSourceRevision || 0) + 1;
+          Object.assign(items, await subscriptions.preflight(chrome, items));
+        }
+        if (!valid(token)) return reply(data);
         let marker;
         if (changed && !review) {
           // Match the complete event (including its status), not an arbitrary
           // subset of cache fields. A delayed event may follow the next write.
-          marker = { values: Object.fromEntries(Object.entries(items).filter(([key, value]) => !same(data[key], value))), expires: now() + 2 * MINUTE };
+          marker = { values: Object.fromEntries(Object.entries(items).filter(([key, value]) => KEYS.includes(key) && !same(data[key], value))), expires: now() + 2 * MINUTE };
           ownCommits.push(marker);
           if (ownCommits.length > 8) ownCommits.shift();
         }
@@ -216,10 +221,21 @@
         return reply({ ...data, ...items });
       }); } catch (error) {
         if (!valid(token)) return reply(await read());
-        return finishFailure(token, captured, pref, 'storage_failed');
+        return finishFailure(token, captured, pref, error.code === 'storage_quota' ? 'storage_quota' : 'storage_failed');
       }
       if (committed && valid(token)) {
-        try { await refresh(); } catch (_) { safeReport('proxy_failed'); }
+        try { await refresh(); } catch (_) {
+          safeReport('proxy_failed');
+          // Keep the successful download and rollback snapshot. Don't overwrite a
+          // later manual check, opt-out, or a status for a different source.
+          await mutateConfiguration(async () => {
+            const data = await read();
+            if (!valid(token) || !same(oldStatus(data), result.status)) return;
+            const status = { ...result.status, error: 'proxy_failed' };
+            await write({ [STATUS]: status });
+            result = reply({ ...data, [STATUS]: status });
+          });
+        }
       }
       return result;
     }

@@ -793,3 +793,65 @@ test('proxy login requires the actual selected fixed server or exact generated P
     assert.equal(context.matchesAuthProxy(details, server, { ...data, pacScriptData: data.pacScriptData + '\n' }), false);
   }
 });
+
+test('saved rules are not confirmed by a cache-only refresh after a failed Chrome write', async () => {
+  const worker = createWorker(); await worker.refresh();
+  const installed = worker.state.value.pacScript.data;
+  worker.state.fault = { operation: 'proxy.set' };
+  worker.changeRules(['shop.example']);
+  assert.equal((await worker.refresh()).success, false);
+  assert.equal(worker.state.value.pacScript.data, installed);
+  assert.equal(worker.data.proxyRuntimeStatus.applyState, 'failed');
+  assert.equal(worker.data.proxyRuntimeStatus.applyFailure, 'proxy_failed');
+  assert.equal(worker.state.badges.at(-1), '!');
+  assert.notEqual(worker.data.proxyRuntimeStatus.generation, worker.data.proxyRuntimeStatus.appliedGeneration);
+  assert.notEqual((await worker.refresh(false)).applyState, 'confirmed');
+  assert.doesNotMatch(JSON.stringify(worker.data.proxyRuntimeStatus), /shop\.example|127\.0\.0\.1/);
+  worker.state.fault = null;
+  assert.equal((await worker.refresh()).applyState, 'confirmed');
+  assert.equal(worker.data.proxyRuntimeStatus.generation, worker.data.proxyRuntimeStatus.appliedGeneration);
+  assert.equal(worker.state.badges.at(-1), '');
+  assert.match(route(worker.state.value.pacScript.data, 'shop.example'), /^SOCKS5 /);
+});
+
+test('explicit Global selection remains independent of PAC cache quota', async () => {
+  const worker = createWorker({ mode: 'direct' });
+  worker.state.fault = { operation: 'storage.set' };
+  const result = await worker.selectMode('fixed_servers');
+  assert.equal(result.success, true); assert.equal(result.applyState, 'confirmed');
+  assert.equal(worker.state.value.rules.singleProxy.port, 10808);
+});
+
+test('unbound cloud mutations fail before the cloud service can touch the account', async () => {
+  const worker = createWorker();
+  for (const type of ['MANUAL_SYNC_DOWNLOAD', 'MANUAL_SYNC_UPLOAD', 'MANUAL_SYNC_UNDO']) {
+    assert.equal((await worker.request({ type })).error, 'config_changed');
+  }
+  assert.equal((await worker.request({ type: 'MANUAL_SYNC_UNDO', accountRevision: 0 })).error, 'undo_unavailable');
+});
+
+test('compact PAC login requires a full confirmed script, never only a hash or an old generation', async () => {
+  const worker = createWorker();
+  const server = worker.data.serverList[0]; server.scheme = 'HTTP';
+  Object.assign(worker.data, { pacCacheCompact: true, pacScriptData: null });
+  assert.equal((await worker.refresh()).applyState, 'confirmed');
+  assert.equal(worker.data.pacScriptData, null);
+  const actual = { levelOfControl: 'controlled_by_this_extension', value: worker.state.value };
+  assert.equal(worker.context.matchesAuthProxy(actual, server, worker.data), true);
+  const other = structuredClone(actual); other.value.pacScript.data += '\n';
+  assert.equal(worker.context.matchesAuthProxy(other, server, worker.data), false);
+  worker.state.storageChanged({ userRules: { newValue: ['another.example'] } }, 'local');
+  assert.equal(worker.context.matchesAuthProxy(actual, server, worker.data), false);
+});
+
+test('fatal proxy errors invalidate confirmation until a real retry writes and verifies Chrome settings', async () => {
+  const worker = createWorker(); assert.equal((await worker.refresh()).applyState, 'confirmed');
+  const writes = worker.state.writes.length;
+  worker.state.proxyError({ error: 'net::ERR_PAC_SCRIPT_FAILED', fatal: true });
+  assert.equal(worker.data.proxyRuntimeStatus.applyState, 'failed');
+  assert.equal((await worker.refresh(false)).applyState, 'failed');
+  assert.equal(worker.state.writes.length, writes);
+  assert.equal((await worker.refresh(true)).applyState, 'confirmed');
+  assert.equal(worker.state.writes.length, writes + 1);
+  assert.equal(worker.data.proxyRuntimeStatus.error, null);
+});

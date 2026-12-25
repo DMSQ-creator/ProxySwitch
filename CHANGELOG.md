@@ -1,5 +1,21 @@
 # 更新说明 / Changelog
 
+## v7.18.0 — 2026-12-25
+
+### 中文
+
+- 分开显示配置已保存与 Chrome 已确认应用，核对实际 PAC、代理端点和控制权。未确认时可以重试；不把应用确认当作出口测试。
+- 云备份增加远端版本检查、冲突暂停、恢复差异和撤销记录校验。恢复切换订阅源会暂停自动更新。默认跳过带参数和非公开路径的订阅地址；备份密码框不再回填。
+- 优化规则匹配、冲突检查和批量导入，提供旧前导点规则的确认迁移。大幅缩水的订阅留待手动审核；更新前检查容量，避免重复保存大型 PAC。
+- 代理登录可仅保存至浏览器会话。改进中、英、西、俄四种语言的提示、诊断刷新和故障日志读取；精简运行包。未添加权限。
+
+### English
+
+- Distinguish a saved configuration from settings confirmed by Chrome. Verify the full PAC, proxy endpoint and ownership; retry unconfirmed changes. This is not an exit-IP test.
+- Check remote backup versions and pause on conflicts. Preview changes and bind undo to a specific restore. Changing subscription sources on restore pauses scheduled downloads. Skip URLs with parameters or non-public paths by default. Do not prefill backup passwords.
+- Improve rule lookup, overlap checks and batch imports. Review old leading-dot rules before changing them. Hold substantial subscription reductions for review, check capacity and avoid duplicating large generated PAC scripts.
+- Offer session-only proxy logins. Improve Chinese, English, Spanish and Russian feedback, diagnostic polling and log reads. Ship a smaller runtime package. No additional permissions.
+
 ## v7.17.0 — 2026-12-24
 
 ### 中文

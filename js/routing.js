@@ -2,34 +2,49 @@
 // Functions embedded into the PAC deliberately use ES5 syntax and no browser APIs.
 (function (root) {
   'use strict';
+  function normalizeRule(value) {
+    if (typeof value !== 'string') return '';
+    let rule = value.trim().toLowerCase();
+    let prefix = '';
+    if (rule.indexOf('*.') === 0) { prefix = '*.'; rule = rule.slice(2); }
+    else if (rule.indexOf('.') === 0) { prefix = '.'; rule = rule.slice(1); }
+    if (/[^\x00-\x7f]/.test(rule)) {
+      try { rule = new URL('http://' + rule).hostname; } catch (_) { return ''; }
+    }
+    return rule ? prefix + rule : '';
+  }
+  function eachRule(values, add) {
+    if (!values || typeof values === 'string' || typeof values[Symbol.iterator] !== 'function') return;
+    for (const value of values) {
+      const rule = normalizeRule(value);
+      if (rule) add(rule);
+    }
+  }
   function normalizeRules(values) {
-    if (!values || typeof values[Symbol.iterator] !== 'function' || typeof values === 'string') return [];
-    return Array.from(new Set(Array.from(values).filter(value => typeof value === 'string').map(value => {
-      let rule = value.trim().toLowerCase();
-      let prefix = '';
-      if (rule.indexOf('*.') === 0) { prefix = '*.'; rule = rule.slice(2); }
-      else if (rule.indexOf('.') === 0) { prefix = '.'; rule = rule.slice(1); }
-      if (/[^\x00-\x7f]/.test(rule)) {
-        try { rule = new URL('http://' + rule).hostname; } catch (_) { return ''; }
-      }
-      return rule ? prefix + rule : '';
-    }).filter(Boolean)));
+    const unique = new Set();
+    eachRule(values, rule => unique.add(rule));
+    return Array.from(unique);
   }
   function mapOf(values) {
     const map = Object.create(null);
-    values.forEach(value => { map[value] = 1; });
+    eachRule(values, rule => { map[rule] = 1; });
     return map;
   }
   function prepare(config) {
     config = config || {};
-    const userRules = normalizeRules(config.userRules);
-    return {
-      user: mapOf(userRules.filter(rule => rule.indexOf('*') < 0)),
-      wildcard: userRules.filter(rule => rule.indexOf('*') >= 0),
-      whitelist: mapOf(normalizeRules(config.userWhitelist)),
-      subscription: mapOf(normalizeRules(config.gfwDomains)),
-      temporary: mapOf(normalizeRules(config.tempRules)),
+    const user = Object.create(null), wildcard = [];
+    for (const rule of normalizeRules(config.userRules)) {
+      if (rule.includes('*')) wildcard.push(rule);
+      else user[rule] = 1;
+    }
+    const rules = {
+      user, wildcard,
+      whitelist: mapOf(config.userWhitelist),
+      subscription: mapOf(config.gfwDomains),
+      temporary: mapOf(config.tempRules),
     };
+    indexesFor(rules);
+    return rules;
   }
   function suffixRule(host, map) {
     if (!map) return '';
@@ -42,13 +57,73 @@
     }
     return '';
   }
+  // Match the old regexp dot (one code unit, except line terminators).
+  function globChar(text, i) {
+    var code = text.charCodeAt(i);
+    return code !== 10 && code !== 13 && code !== 8232 && code !== 8233;
+  }
+  // ES5, shared with the PAC. Retry only the most recent star; unlike a
+  // generated regexp this needs neither compilation nor recursive backtracking.
+  function globMatch(text, pattern, start) {
+    var i = 0, j = start, star = -1, retry = 0;
+    while (i < text.length) {
+      var token = pattern.charAt(j);
+      if (token === '*') {
+        star = j++;
+        retry = i;
+      } else if (token === '?' ? globChar(text, i) : token === text.charAt(i)) {
+        i++;
+        j++;
+      } else if (star >= 0 && globChar(text, retry)) {
+        i = ++retry;
+        j = star + 1;
+      } else return false;
+    }
+    while (pattern.charAt(j) === '*') j++;
+    return j === pattern.length;
+  }
   function wildcardMatch(host, pattern) {
-    var escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-    var regex = new RegExp('^' + escaped + '$');
-    return regex.test(host) || regex.test('.' + host);
+    return globMatch(host, pattern, 0) || globMatch('.' + host, pattern, 0);
+  }
+  // Only complete literal labels after the last wildcard are mandatory.
+  function wildcardAnchor(pattern) {
+    var last = Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?'));
+    var dot = pattern.indexOf('.', last + 1);
+    return dot < 0 ? '' : pattern.slice(dot + 1);
+  }
+  function groupWildcards(patterns) {
+    var groups = Object.create(null);
+    for (var i = 0; i < patterns.length; i++) {
+      var key = wildcardAnchor(patterns[i]);
+      if (groups[key]) groups[key].push(i);
+      else groups[key] = [i];
+    }
+    return groups;
+  }
+  function firstWildcard(host, rules) {
+    var patterns = rules.wildcard, best = patterns.length;
+    if (!best) return '';
+    var groups = wildcardGroups(rules), part = host;
+    // Check all applicable buckets, including unanchored globs. The earliest
+    // configured match wins, not necessarily the most specific anchor.
+    while (true) {
+      var ids = groups[part];
+      if (ids) {
+        for (var i = 0; i < ids.length && ids[i] < best; i++) {
+          if (wildcardMatch(host, patterns[ids[i]])) { best = ids[i]; break; }
+        }
+      }
+      if (!part || best === 0) break;
+      var dot = part.indexOf('.');
+      part = dot < 0 ? '' : part.slice(dot + 1);
+    }
+    return best < patterns.length ? patterns[best] : '';
   }
   function localHost(host) {
-    host = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+    return isLocal(String(host || '').toLowerCase());
+  }
+  function isLocal(host) {
+    if (host.charAt(0) === '[' || host.charAt(host.length - 1) === ']') host = host.replace(/^\[|\]$/g, '');
     if (host.indexOf(':') >= 0) {
       // IPv6 literals are not plain local hostnames. Only local address ranges bypass proxy rules.
       var embedded = host.match(/^(?:::ffff:)([0-9.]+)$/);
@@ -85,32 +160,35 @@
   function evaluate(host, rules, options) {
     options = options || {};
     var mode = options.mode || 'pac_script';
-    var now = typeof options.now === 'number' ? options.now : Date.now();
     if (mode !== 'pac_script') {
       return { route: mode === 'fixed_servers' ? 'proxy' : mode === 'direct' ? 'direct' : mode === 'system' ? 'system' : 'unknown', source: 'mode', rule: mode };
     }
     host = String(host || '').toLowerCase();
     if (!host) return { route: 'unknown', source: 'default', rule: '' };
-    if (localHost(host)) return { route: 'direct', source: 'local', rule: '' };
-    var match = suffixRule(host, rules.whitelist);
-    // Existing explicit direct rules retain their established priority.
-    if (match) return { route: 'direct', source: 'whitelist', rule: match };
-    for (var w = 0; w < rules.wildcard.length; w++) {
-      if (wildcardMatch(host, rules.wildcard[w])) return { route: 'proxy', source: 'user', rule: rules.wildcard[w] };
+    if (isLocal(host)) return { route: 'direct', source: 'local', rule: '' };
+    // Walk the labels once. Remember the most specific match in each lower
+    // tier, but only a whitelist hit can short-circuit the remaining parents.
+    var part = host, user = '', temporary = '', subscription = '';
+    var own = Object.prototype.hasOwnProperty;
+    while (part) {
+      if (rules.whitelist && own.call(rules.whitelist, part)) return { route: 'direct', source: 'whitelist', rule: part };
+      if (!user && rules.user && own.call(rules.user, part)) user = part;
+      if (!user && !temporary && rules.temporary && own.call(rules.temporary, part)) temporary = part;
+      if (!user && !temporary && !subscription && rules.subscription && own.call(rules.subscription, part)) subscription = part;
+      var dot = part.indexOf('.');
+      if (dot < 0) break;
+      part = part.slice(dot + 1);
     }
-    match = suffixRule(host, rules.user);
+    var match = firstWildcard(host, rules) || user;
     if (match) return { route: 'proxy', source: 'user', rule: match };
     // Explicit rules added during a trial also win, without relying on a timer.
-    if (activeTrial(options.trial, now)) {
+    if (options.trial && activeTrial(options.trial, typeof options.now === 'number' ? options.now : Date.now())) {
       for (var t = 0; t < options.trial.hosts.length; t++) {
         if (suffixOf(host, options.trial.hosts[t])) return { route: options.trial.direction, source: 'trial', rule: options.trial.hosts[t] };
       }
     }
-    var sources = ['temporary', 'subscription'];
-    for (var i = 0; i < sources.length; i++) {
-      match = suffixRule(host, rules[sources[i]]);
-      if (match) return { route: 'proxy', source: sources[i], rule: match };
-    }
+    if (temporary) return { route: 'proxy', source: 'temporary', rule: temporary };
+    if (subscription) return { route: 'proxy', source: 'subscription', rule: subscription };
     return { route: 'direct', source: 'default', rule: '' };
   }
   function hostname(value) {
@@ -150,111 +228,147 @@
     add('direct', 'default');
     return { current: evaluate(host, rules, options), automatic, matches };
   }
-  function conflict(host, rules, direction) {
-    // Saving a suffix rule must not silently override an explicit child rule either.
-    const opposite = direction === 'proxy' ? rules.whitelist : rules.user;
-    if (Object.keys(opposite).some(rule => suffixOf(host, rule) || suffixOf(rule, host))) return true;
-    if (direction === 'direct') {
-      return rules.wildcard.some(rule => {
-        if (wildcardMatch(host, rule)) return true;
-        const suffix = rule.substring(rule.lastIndexOf('*') + 1).replace(/^\./, '');
-        return !suffix || suffixOf(suffix, host) || suffixOf(host, suffix);
-      });
-    }
-    return false;
+  // These are snapshots, not part of the serialized rules or PAC. Rebuild
+  // lazily for callers that pass a JSON round-trip of prepare()'s result.
+  const indexes = new WeakMap();
+  function validSuffix(rule) {
+    return /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(rule) && rule !== 'local' && !rule.endsWith('.local');
   }
-  function wildcardSuffixOverlap(pattern, domain, budget) {
-    // Report an overlap only after finding a hostname that actually matches both
-    // rules. A shared textual suffix alone does not prove two rule scopes meet.
-    if (domain === 'local' || domain.endsWith('.local')) return false;
-    if (wildcardMatch(domain, pattern) && !localHost(domain)) return true;
+  function suffixIndex(values, groups) {
+    const children = Object.create(null);
+    const exact = groups || Object.create(null);
+    for (let i = 0; i < values.length; i++) {
+      let part = groups ? wildcardAnchor(values[i]) : values[i];
+      if (!groups) exact[part] = [i];
+      for (let dot = part.indexOf('.'); dot >= 0; dot = part.indexOf('.')) {
+        part = part.slice(dot + 1);
+        if (!part) break;
+        if (children[part]) children[part].push(i);
+        else children[part] = [i];
+      }
+    }
+    return { values, exact, children };
+  }
+  function indexesFor(rules) {
+    let cached = indexes.get(rules);
+    if (!cached) {
+      const patterns = rules.wildcard || [];
+      cached = {
+        user: suffixIndex(Object.keys(rules.user || {}).filter(validSuffix)),
+        whitelist: suffixIndex(Object.keys(rules.whitelist || {}).filter(validSuffix)),
+        wildcard: suffixIndex(patterns, groupWildcards(patterns)),
+      };
+      indexes.set(rules, cached);
+    }
+    return cached;
+  }
+  function wildcardGroups(rules) {
+    return indexesFor(rules).wildcard.exact;
+  }
+  // A glob's mandatory labels and a suffix rule must be equal or nested.
+  // Merge the applicable lists by original position without sorting or
+  // copying a potentially huge subtree just to return its first few hits.
+  function* overlapping(index, domain) {
+    if (!domain) { yield* index.values; return; }
+    const lists = [];
+    function include(ids) {
+      if (ids) lists.push({ ids, cursor: 0 });
+    }
+    include(index.children[domain]);
+    include(index.exact['']);
+    for (let part = domain; part; ) {
+      include(index.exact[part]);
+      const dot = part.indexOf('.');
+      if (dot < 0) break;
+      part = part.slice(dot + 1);
+    }
+    while (lists.length) {
+      let first = 0;
+      for (let i = 1; i < lists.length; i++) {
+        if (lists[i].ids[lists[i].cursor] < lists[first].ids[lists[first].cursor]) first = i;
+      }
+      const list = lists[first];
+      yield index.values[list.ids[list.cursor++]];
+      if (list.cursor === list.ids.length) lists.splice(first, 1);
+    }
+  }
+  function wildcardSuffixOverlap(pattern, domain) {
     const tail = pattern.slice(Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?')) + 1);
     if (tail && !domain.endsWith(tail) && !tail.endsWith(domain)) return false;
-    // wildcardMatch also tests '.' + host. Its derivatives after that synthetic
-    // dot let the same search cover leading-dot and ? patterns without inventing
-    // a leading dot in the actual hostname.
-    const patterns = new Set([pattern]);
-    let first = 0;
-    while (pattern[first] === '*') { patterns.add(pattern.slice(first)); first++; }
-    if (pattern[first] === '.' || pattern[first] === '?') patterns.add(pattern.slice(first + 1));
-    const suffix = '*.' + domain;
-    for (const candidate of patterns) {
-      const queue = [[0, 0, 0, '']];
-      const visited = new Set();
-      let cursor = 0;
-      while (cursor < queue.length && budget.remaining > 0) {
-        const [left, right, labelLength, text] = queue[cursor++];
-        const key = left + ':' + right + ':' + labelLength;
-        if (visited.has(key)) continue;
-        visited.add(key);
-        budget.remaining--;
-        if (left === candidate.length && right === suffix.length) {
-          if (labelLength && suffixOf(text, domain) && !localHost(text) && wildcardMatch(text, pattern)) return true;
-          continue;
-        }
-        const a = candidate[left], b = suffix[right];
-        if (a === '*') queue.push([left + 1, right, labelLength, text]);
-        if (b === '*') queue.push([left, right + 1, labelLength, text]);
-        if (!a || !b || text.length >= 253) continue;
-        const wildA = a === '*' || a === '?', wildB = b === '*' || b === '?';
-        const letters = !wildA ? [a] : !wildB ? [b] : ['a', '.'];
-        for (const letter of letters) {
-          if ((!wildA && a !== letter) || (!wildB && b !== letter) || !/^[a-z0-9_.-]$/.test(letter)) continue;
-          if (letter === '.' ? labelLength === 0 : labelLength >= 63) continue;
-          queue.push([a === '*' ? left : left + 1, b === '*' ? right : right + 1,
-            letter === '.' ? 0 : labelLength + 1, text + letter]);
-        }
+    if (wildcardMatch(domain, pattern) && !localHost(domain)) return true;
+    const suffix = '.' + domain;
+    const maxPrefix = 253 - suffix.length;
+    if (maxPrefix < 1 || domain.split('.').some(label => label.length > 63)) return false;
+
+    // Split a possible child into a nonempty prefix and the fixed suffix.
+    // For each final label length, only the shortest prefix matters. A star
+    // at the split can consume both prefix and suffix characters.
+    pattern = pattern.replace(/\*+/g, '*');
+    let lengths = [0];
+    for (let i = 0; i < pattern.length; i++) {
+      const token = pattern[i];
+      const next = token === '*' ? lengths : [];
+      function keep(label, size) {
+        if (size <= maxPrefix && (next[label] === undefined || size < next[label])) next[label] = size;
       }
+      if (token === '*') {
+        // The star may finish a label, start another, and still consume
+        // part of the suffix. Further complete labels only add length.
+        for (let n = 1; n < lengths.length; n++) keep(0, lengths[n] + 1);
+        for (let n = 0; n < 63; n++) keep(n + 1, lengths[n] + 1);
+      }
+      // The suffix excludes .local. Even a private IPv4 child admits a
+      // nonlocal witness: expand '*' with an extra label before the suffix,
+      // repeating the consumed suffix prefix if the star is inside it.
+      if (lengths.length > 1 && (token === '.' || token === '?' || token === '*') && globMatch(suffix, pattern, i)) return true;
+      if (token === '*') continue;
+      // Only one synthetic dot is available, before the first real label.
+      if ((token === '.' || token === '?') && (i === 0 || i === 1 && pattern[0] === '*')) keep(0, 0);
+      for (let n = 0; n < lengths.length; n++) {
+        if (lengths[n] === undefined) continue;
+        if (n && (token === '.' || token === '?')) keep(0, lengths[n] + 1);
+        if (token !== '.' && n < 63) keep(n + 1, lengths[n] + 1);
+      }
+      if (!next.length) return false;
+      lengths = next;
     }
-    // Extremely complex patterns stay unclassified. The existing conservative
-    // conflict() guard still protects mutation paths that cannot prove safety.
     return false;
   }
+  function conflict(host, rules, direction) {
+    return findConflicts(host, rules, direction, { limit: 1 }).length !== 0;
+  }
   function findConflicts(value, rules, direction, options = {}) {
-    const candidate = normalizeRules([value])[0];
+    const candidate = normalizeRule(value);
     if (!candidate || !rules || !['proxy', 'direct'].includes(direction)) return [];
     const limit = Number.isInteger(options && options.limit) ? Math.max(0, Math.min(100, options.limit)) : 20;
-    if (!limit) return [];
-    // Details are intentionally a bounded sample, not a second exhaustive rules
-    // engine. The boolean mutation guard remains independent of these UI limits.
-    const budget = { remaining: 4096 };
     const glob = candidate.includes('*');
-    const validSuffix = rule => /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(rule);
-    if (glob ? !/^[a-z0-9_.*?-]+$/.test(candidate) : !validSuffix(candidate)) return [];
-    if (direction === 'direct' && glob) return [];
-    if (!glob && (candidate === 'local' || candidate.endsWith('.local'))) return [];
+    if (!limit || (glob ? direction !== 'proxy' || !/^[a-z0-9_.*?-]+$/.test(candidate) : !validSuffix(candidate))) return [];
     const source = direction === 'proxy' ? 'whitelist' : 'user';
-    const opposite = direction === 'proxy' ? rules.whitelist || {} : rules.user || {};
+    const cache = indexesFor(rules), opposite = cache[source];
     const found = [];
-    const matched = new Set();
-    if (!glob) {
-      // Find actual exact/ancestor blockers first even in a very large rules list.
-      let parent = candidate;
-      while (parent) {
-        if (Object.prototype.hasOwnProperty.call(opposite, parent)) {
-          found.push({ rule: parent, source, relation: parent === candidate ? 'exact' : 'parent' });
-          matched.add(parent);
-          if (found.length >= limit) return found;
-        }
-        const dot = parent.indexOf('.');
-        if (dot < 0) break;
-        parent = parent.slice(dot + 1);
+    function add(rule, relation) {
+      found.push({ rule, source, relation });
+      return found.length >= limit;
+    }
+    if (glob) {
+      for (const rule of overlapping(opposite, wildcardAnchor(candidate))) {
+        if (wildcardSuffixOverlap(candidate, rule) && add(rule, 'overlap')) break;
       }
+      return found;
     }
-    for (const rule in opposite) {
-      if (budget.remaining-- <= 0) break;
-      if (matched.has(rule) || !Object.prototype.hasOwnProperty.call(opposite, rule)) continue;
-      // Leading-dot non-glob rules are inert in the established PAC semantics.
-      if (!validSuffix(rule)) continue;
-      if (glob) {
-        if (wildcardSuffixOverlap(candidate, rule, budget)) found.push({ rule, source, relation: 'overlap' });
-      } else if (suffixOf(rule, candidate)) found.push({ rule, source, relation: 'child' });
-      if (found.length >= limit) return found;
+    for (let part = candidate; part; ) {
+      if (opposite.exact[part] && add(part, part === candidate ? 'exact' : 'parent')) return found;
+      const dot = part.indexOf('.');
+      if (dot < 0) break;
+      part = part.slice(dot + 1);
     }
-    if (direction === 'direct') for (const rule of rules.wildcard || []) {
-      if (budget.remaining-- <= 0) break;
-      if (wildcardSuffixOverlap(rule, candidate, budget)) found.push({ rule, source, relation: 'overlap' });
-      if (found.length >= limit) return found;
+    for (const id of opposite.children[candidate] || []) {
+      if (add(opposite.values[id], 'child')) return found;
+    }
+    if (direction === 'direct') {
+      for (const rule of overlapping(cache.wildcard, candidate)) {
+        if (/^[a-z0-9_.*?-]+$/.test(rule) && wildcardSuffixOverlap(rule, candidate) && add(rule, 'overlap')) break;
+      }
     }
     return found;
   }
@@ -283,8 +397,12 @@
       'var psRules = ' + JSON.stringify(rules) + ';',
       'var psTrial = ' + JSON.stringify(safeTrial(trial)) + ';',
       'var Proxy = ' + JSON.stringify(proxy) + ';',
-      suffixRule.toString(), wildcardMatch.toString(), localHost.toString(), suffixOf.toString(), activeTrial.toString(), evaluate.toString(),
-      'function FindProxyForURL(url, host) { return evaluate(host, psRules, { trial: psTrial, now: Date.now() }).route === "proxy" ? Proxy : "DIRECT"; }',
+      globChar.toString(), globMatch.toString(), wildcardMatch.toString(), wildcardAnchor.toString(),
+      groupWildcards.toString(), firstWildcard.toString(), localHost.toString(), isLocal.toString(), suffixOf.toString(),
+      activeTrial.toString(), evaluate.toString(),
+      'var psGroups = groupWildcards(psRules.wildcard);',
+      'function wildcardGroups() { return psGroups; }',
+      'function FindProxyForURL(url, host) { return evaluate(host, psRules, { trial: psTrial }).route === "proxy" ? Proxy : "DIRECT"; }',
     ].join('\n');
   }
   const api = { normalizeRules, prepare, evaluate, explain, conflict, findConflicts, buildPac, pacEndpoint, hostname, localHost, activeTrial, safeTrial };

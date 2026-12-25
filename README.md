@@ -116,6 +116,8 @@ ProxySwitch/
 
 ### 版本规则
 
+运行 `python3 tools/package-release.py <新输出目录>` 生成仅含运行资源、许可证和隐私政策的 ZIP，不覆盖同名文件。
+
 版本号统一为三段：功能更新使用 `7.16.0`、`7.17.0`，小修复使用 `7.16.1`、`7.16.2`，不补前导零。按正式发布递增，同一待发布版本可合并多次修改；已发布版本号不重复使用。扩展、GitHub Release、安装包与更新说明保持一致。
 
 ### 📖 使用说明
@@ -125,7 +127,7 @@ ProxySwitch/
     *   进入“服务器配置”，添加或编辑 HTTP、HTTPS、SOCKS4 或 SOCKS5 代理。
     *   **代理账号（Chrome 108+）**：选择 HTTP 或 HTTPS 后，勾选“使用代理用户名和密码”，输入账号和密码，保存并按提示授权。支持全局代理与自动分流模式下的 Basic、Digest 认证，不代填网站登录。Chrome 不支持 SOCKS4/5 用户名密码认证。
     *   **修改或删除**：原密码不回显。同一服务器、用户名和端点不变时，密码留空可保留。改用户名、协议、地址或端口需重新输入密码。取消勾选并保存可清除账号。首次授权后仍弹登录框，或更换、清除账号后仍使用旧账号时，请完全退出并重新打开 Chrome。
-    *   **安全提示**：只在专用输入框填写凭据，不要写进地址、备注或规则。账号和密码以明文保存在本机 `chrome.storage.local`，不进入 PAC、导出、云备份、恢复撤销或诊断报告。HTTP 代理上的 Basic 认证可能暴露密码，即使目标网页是 HTTPS。建议使用可信的 HTTPS 代理。
+    *   **安全提示**：只在专用输入框填写凭据，不要写进地址、备注或规则。默认以明文保存在本机 `chrome.storage.local`。可改选“仅本次浏览器会话”，此时账号和密码只进入 `chrome.storage.session`，本机配置只保留端点与随机引用。浏览器重启、扩展重载或更新后须重新输入；更换保存方式须重填密码。两种方式均不进入 PAC、导出、云备份、恢复撤销或诊断报告。HTTP 代理上的 Basic 认证可能暴露密码，即使目标网页是 HTTPS。建议使用可信的 HTTPS 代理。
     *   首次安装提供 `SOCKS5 127.0.0.1:1080` 示例配置；请确认它与代理软件实际的协议和监听端口一致。确认配置不代表通过连通性测试；升级不会覆盖现有服务器。
     *   展开“测试当前线路”可填写 HTTPS 测试地址，查看测试时的浏览器模式、目标及结果。测试仅在点击后发起，不切换模式，也不会单独测量代理服务器延迟；无法读取响应状态时不会宣称 HTTP 成功。
     *   高级设置可选择自动模式的代理失败后是否允许直连。默认允许；关闭后只有命中代理的请求去掉直连后备项，不影响白名单、本地地址和默认直连。它不控制 Clash 内部分流，也不保证整个设备的线路或实际出口 IP。
@@ -157,6 +159,14 @@ ProxySwitch/
     *   语言选择优先于浏览器默认语言；例如 Chrome 使用英文时，仍可将插件设置为简体中文。
     *   如果其他栏目还有未保存草稿，切换语言会先保存选择并提示刷新，不会直接丢弃输入；先保存或取消草稿，再刷新应用新语言。
 
+### 保存、应用和备份冲突
+
+- **已保存**表示本机配置已写入。**已应用**表示 Chrome 读回的完整 PAC 或固定代理与配置一致，不代表代理可达或出口 IP 已改变。未确认时点击重试；如由策略或其他扩展控制，先检查控制权。直连和系统模式不使用分流规则。
+- JSON 规则文件上限 8 MiB，单列表合并后最多 10 万条。格式错误时整包拒绝。导入前会提示前导点修正；旧条目须在规则页单独确认迁移。备注冲突时先整理备注。
+- 备份密码框留空保留原值，使用清除按钮删除；更换 WebDAV 地址请重填密码。默认不上传带参数、片段或非公开路径的订阅地址，需要时在备份设置中单独允许。旧备份不会自动清除；如曾上传密钥，请检查历史版本并轮换。
+- 远端已改变时暂停上传。先预览，选择恢复，或确认以本机覆盖当前远端版本。不会自动合并。WebDAV 强 ETag 支持条件写；无强 ETag 或 GitHub Gist 只能写前比对，无法消除同时写入的窗口。部分恢复未涉及的待上传字段保留并暂停，确认后再手动上传。撤销恢复也不会马上反写云端，可在下一次编辑或手动上传时继续。恢复换源会关闭自动更新，核对新来源后再手动开启。撤销只针对指定记录，不找回已清除的密码。
+- 大型 PAC 按需生成，更新订阅前估算容量；空间不足时不会为了更新而丢掉上一版。容量仍受 Chrome 配额和其他配置占用影响。
+
 ### GFWList 自动更新
 
 自动更新默认关闭。先在 GFWList 页面填写并保存您信任的 HTTP/HTTPS 规则源，再展开“自动更新”，开启并保存检查间隔：6 小时、12 小时、24 小时或 7 天，默认 24 小时。开启后无需保持设置页打开；可用“立即检查”主动检查已保存的源。开关、间隔和运行状态仅存本机，不参加配置导出或云备份。
@@ -165,7 +175,7 @@ ProxySwitch/
 
 检查失败后会逐步延长重试间隔。浏览器完全退出时不会执行；重新启动或设备唤醒后安排补检，不会逐次补跑所有错过的周期。浏览器调度可能延后，因此显示的下次检查时间不是精确执行承诺。下载沿用当前浏览器线路，可能经过既有代理；自动更新不能保证规则源或代理始终可达，也不会替您切换代理模式。
 
-后台订阅请求不携带 Cookie 或 Referrer。故障日志只记录安全的结果类别，不记录规则内容或完整订阅 URL；本机状态只含结果、时间、数量和用于调度关联的源指纹。订阅源地址本身仍遵循原有配置备份行为，详情见[隐私政策](Privacy.md)。
+后台订阅请求不携带 Cookie 或 Referrer。故障日志只记录安全的结果类别，不记录规则内容或完整订阅 URL；本机状态只含结果、时间、数量和用于调度关联的源指纹。订阅源地址的备份受上述隐私选项控制，详情见[隐私政策](Privacy.md)。
 
 ### 图标含义
 
@@ -353,6 +363,8 @@ For installation from GitHub, use your browser's **Load unpacked** option:
 
 ### Versioning
 
+Run `python3 tools/package-release.py <new-output-directory>` to create a runtime ZIP including the license and privacy policy. Existing packages are never overwritten.
+
 Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and maintenance releases such as `7.16.1` and `7.16.2`, without leading zeros. Increment per published release, not per edit; combine unreleased changes and never reuse a published version number. Keep the extension, GitHub Release, package, and changelog aligned.
 
 ### 📖 Usage
@@ -362,7 +374,7 @@ Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and mai
     *   Open **Server Configuration** to add or edit an HTTP, HTTPS, SOCKS4 or SOCKS5 proxy.
     *   **Proxy login (Chrome 108+):** Choose HTTP or HTTPS, check **Use proxy username and password**, enter both fields, save and grant permission when prompted. Basic and Digest work in Global and Auto modes. This does not fill website logins. Chrome does not support SOCKS4/5 username and password authentication.
     *   **Change or remove:** The saved password is not shown. Leave it blank to keep it for the same server, username and endpoint. Re-enter it after changing the username, protocol, host or port. Uncheck and save to remove the login. If Chrome still prompts after the first grant or uses a previous login after a change or removal, quit Chrome completely and reopen it.
-    *   **Security:** Use only the dedicated fields, not the address, label or rules. Credentials are stored unencrypted in `chrome.storage.local`, outside PAC scripts, exports, cloud backups, restore undo and diagnostic reports. Basic over an HTTP proxy can expose the password even when visiting HTTPS websites. Prefer a trusted HTTPS proxy.
+    *   **Security:** Use only the dedicated fields, not the address, label or rules. By default, credentials are stored unencrypted in `chrome.storage.local`. The session-only option keeps the username and password in `chrome.storage.session`, with only the endpoint and a random reference stored locally. Re-enter them after a browser restart, extension reload or update; changing storage mode also requires the password. Both options exclude credentials from PAC scripts, exports, cloud backups, restore undo and diagnostic reports. Basic over an HTTP proxy can expose the password even when visiting HTTPS websites. Prefer a trusted HTTPS proxy.
     *   New installations include a sample `SOCKS5 127.0.0.1:1080` configuration. Confirm the protocol and port used by your proxy application. Confirming configuration is not a connectivity test; upgrades retain existing servers.
     *   Expand **Test Current Route** to choose an HTTPS target and see the browser mode, target, and outcome. Tests run only on click, never switch modes, and do not independently measure proxy-server latency. An unreadable response status is not presented as confirmed HTTP success.
     *   Advanced settings let you choose whether Auto mode may fall back to direct after a proxy failure. The default preserves existing behavior. Disabling fallback affects proxy-matched routes only; direct-list, local, and default-direct routes remain available. It does not control Clash's internal routing or guarantee a device-wide route or actual exit IP.
@@ -394,6 +406,14 @@ Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and mai
     *   The extension's language setting overrides the browser default. For example, an English Chrome installation can still display the extension in Simplified Chinese.
     *   If another section contains unsaved drafts, changing the language saves the preference and offers an explicit refresh instead of discarding input. Save or cancel those drafts before refreshing.
 
+### Saving, applying and resolving backup conflicts
+
+- **Saved** means a local write succeeded. **Applied** means Chrome returned the expected PAC or fixed proxy. It does not verify connectivity or the exit IP. Retry an unconfirmed application or check policy/extension ownership. Direct and System modes do not use routing rules.
+- JSON imports are limited to 8 MiB and 100,000 entries per merged list. Invalid input rejects the whole file. Review leading-dot changes on import; migrate existing entries separately and resolve note collisions first.
+- Blank backup password fields keep stored secrets; use the clear button to remove them. Re-enter the password for a new WebDAV address. Subscription URLs with parameters, fragments or non-public paths require opt-in. Old backups are not scrubbed: check their history and rotate any exposed keys.
+- If the remote file changes, uploads pause. Preview and restore, or explicitly replace the detected version. No automatic merge. Strong WebDAV ETags support conditional writes; Gist and servers without strong validators have a race between comparison and write. Pending fields outside a partial restore stay on hold until explicit upload. Undo does not immediately write back; a new edit or manual upload can resume previous work. Restoring a different source disables automatic updates; review before re-enabling. Undo targets one restore and cannot retrieve deleted passwords.
+- Large PAC scripts are generated on demand. Subscription updates check available space and do not discard rollback data to fit an update. Actual capacity depends on Chrome quotas and other settings.
+
 ### GFWList Automatic Updates
 
 Automatic updates are off by default. Save a trusted HTTP/HTTPS source on the GFWList page, expand **Automatic updates**, then enable and save an interval: 6, 12, or 24 hours, or 7 days; the default is 24 hours. Options does not need to remain open. **Check now** checks the saved source on demand. The preference, interval, and running status stay local and are excluded from configuration export and cloud backups.
@@ -402,7 +422,7 @@ Ordinary changes apply automatically, retaining one replaced subscription for **
 
 Failed checks retry with increasing delays. Checks do not run while the browser is fully closed. Browser startup or device wake schedules a missed check without replaying every missed interval. Browser scheduling may delay execution, so the next-check time is not an exact guarantee. Downloads use the current browser route and may pass through an existing proxy; automatic updating does not guarantee source or proxy availability and does not switch proxy modes.
 
-Background subscription requests omit cookies and referrers. Fault logs contain safe outcome categories, not rule contents or full source URLs. Local status contains outcomes, times, counts, and a source fingerprint used to associate scheduling state. The source URL itself still follows the existing configuration-backup behavior; see the [Privacy Policy](Privacy.md).
+Background subscription requests omit cookies and referrers. Fault logs contain safe outcome categories, not rule contents or full source URLs. Local status contains outcomes, times, counts, and a source fingerprint used to associate scheduling state. Source URL backups follow the privacy setting above; see the [Privacy Policy](Privacy.md).
 
 ### Toolbar Icon Guide
 

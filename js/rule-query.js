@@ -16,7 +16,8 @@
     const host = hostname(value);
     const mode = settings && settings.value && settings.value.mode || 'unknown';
     const own = settings && settings.levelOfControl === 'controlled_by_this_extension';
-    const result = routing.explain(host, routing.prepare(config), { mode, trial: config.diagnosticTrial, now });
+    const prepared = routing.prepare(config);
+    const result = routing.explain(host, prepared, { mode, trial: config.diagnosticTrial, now });
     // Chromium bypasses loopback/link-local literals before PAC/manual proxy
     // resolution. Private LAN ranges in Global mode do not share this bypass.
     const bare = host.replace(/^\[|\]$/g, '');
@@ -26,7 +27,20 @@
     const browserBypass = !!(own && ['pac_script', 'fixed_servers'].includes(mode) && implicit);
     if (browserBypass) result.current = { route: 'direct', source: 'browser', rule: '' };
     const server = (config.serverList || []).find(item => item.id === config.activeServerId) || (config.serverList || [])[0];
-    return { host, mode, own, browserBypass, ...result,
+    const actual = settings?.value;
+    let unconfirmed = own && ['pac_script', 'fixed_servers'].includes(mode) &&
+      ['failed', 'pending', 'external'].includes(config.proxyRuntimeStatus?.applyState);
+    if (own && mode === 'pac_script' && (actual.pacScript || config.proxyRuntimeStatus)) {
+      const expected = routing.buildPac(server, prepared, config.diagnosticTrial, config);
+      unconfirmed ||= !expected || actual.pacScript?.data !== expected || (actual.pacScript?.mandatory === true) !== (config.proxyFallbackDirect === false);
+    }
+    if (own && mode === 'fixed_servers' && (actual.rules || config.proxyRuntimeStatus)) {
+      const rules = actual.rules, endpoint = rules?.singleProxy;
+      unconfirmed ||= !server || !endpoint || endpoint.host !== server.host || endpoint.port !== server.port ||
+        endpoint.scheme !== server.scheme.toLowerCase() || !!(rules.bypassList?.length || rules.proxyForHttp || rules.proxyForHttps || rules.fallbackProxy);
+    }
+    if (unconfirmed && !browserBypass) result.current = { route: 'unknown', source: 'mode', rule: '' };
+    return { host, mode, own, unconfirmed, browserBypass, ...result,
       endpoint: own && result.current.route === 'proxy' && server ?
         { scheme: server.scheme, host: server.host, port: server.port } : null };
   }
@@ -64,6 +78,7 @@
       output.hidden = false;
       output.appendChild(node('strong', 'rule-query-host', result.host));
       output.appendChild(node('p', 'help-text', format('queryCurrentMode', { MODE: modeLabel(result.mode) })));
+      if (result.unconfirmed) output.appendChild(node('p', 'rule-query-notice', t('applyUnconfirmed')));
       if (!result.own) output.appendChild(node('p', 'rule-query-notice', t('queryExternal')));
       const prediction = result.own ? result.current : result.automatic;
       output.appendChild(node('p', 'rule-query-route ' + prediction.route,
@@ -71,7 +86,7 @@
       if (result.browserBypass) output.appendChild(node('p', 'help-text', t('queryBrowserBypass')));
       if (result.endpoint) output.appendChild(node('p', 'help-text',
         format('queryEndpoint', { ADDRESS: result.endpoint.scheme + '://' + result.endpoint.host + ':' + result.endpoint.port })));
-      if (result.mode !== 'pac_script' || !result.own || result.browserBypass) output.appendChild(node('p', 'help-text', t('queryAutomaticChain')));
+      if (result.unconfirmed || result.mode !== 'pac_script' || !result.own || result.browserBypass) output.appendChild(node('p', 'help-text', t('queryAutomaticChain')));
       const chain = node('ol', 'rule-query-chain');
       for (const match of result.matches) {
         const row = node('li', match.winner ? 'rule-query-winner' : 'rule-query-shadowed');

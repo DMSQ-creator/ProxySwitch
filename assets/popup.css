@@ -89,3 +89,6 @@ html[data-theme="dark"] .domain-card[data-icon-key="pac_org"] { --route-text: #e
 ::-webkit-scrollbar { width: 5px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 5px; }
 @media (prefers-reduced-motion: reduce) { button, select { transition: none; } }
+
+#retryProxyBtn[hidden] { display: none; }
+#retryProxyBtn:not([hidden]) { height: auto; margin-top: 8px; }
