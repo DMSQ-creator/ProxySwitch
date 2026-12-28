@@ -1715,6 +1715,25 @@ function renderCloudSecret(key) {
   $('#' + key).placeholder = allData[key] ? i18n('cloudKeepSecret') : '';
 }
 
+function cloudConflictKey(reason) {
+  switch (reason) {
+    case 'dav_condition_409': return 'cloudDavCondition409';
+    case 'dav_condition_412': return 'cloudDavCondition412';
+    case 'dav_write_409': return 'cloudDavWrite409';
+    case 'dav_write_412': return 'cloudDavWrite412';
+    case 'dav_validator_lost': return 'cloudDavValidatorLost';
+    case 'dav_unverified': return 'cloudDavUnverified';
+    default: return 'cloudConflict';
+  }
+}
+
+function cloudCompatibilityAvailable(conflict) {
+  return !!(conflict?.id && conflict.version?.digest && (conflict.version.etag || conflict.version.requireMatch) &&
+    !conflict.version.missing && !conflict.version.unknown &&
+    ['dav_condition_409', 'dav_condition_412', 'dav_validator_lost'].includes(conflict.reason) &&
+    conflict.accountRevision === (configurationBaseline.cloudAccountRevision || 0) && allData.syncProvider === 'webdav');
+}
+
 function initSyncModule() {
   ['gitToken', 'davUrl', 'davUser', 'davPass', 'syncProvider'].forEach(id => bindDraft(id, id));
   bindDraft('autoSync', 'autoSync', true);
@@ -1735,14 +1754,21 @@ function initSyncModule() {
     if (saved) showToast(i18n('msgSaved'), { target: 'cloudOperationStatus' });
   };
   
-  const upload = () => runCloudOperation(async () => {
+  const upload = (compatibility = false) => runCloudOperation(async () => {
     const conflict = allData.cloudSyncConflict;
     const accountRevision = configurationBaseline.cloudAccountRevision || 0;
-    if ((conflict || allData.cloudSyncNeedsChoice && allData.autoSync || allData.cloudSyncPending?.paused) && !await confirmConfiguration(i18n('cloudOverwrite'), [i18n('cloudOverwriteWarn')], 'cloudOverwrite')) {
-      setOperationStatus('cloudOperationStatus', i18n('msgCloudCanceled'), 'warning'); return;
+    if (compatibility && !cloudCompatibilityAvailable(conflict)) {
+      setOperationStatus('cloudOperationStatus', i18n('msgConfigurationChanged'), 'warning'); return;
+    }
+    const title = compatibility ? 'cloudCompat' : 'cloudOverwrite';
+    const warning = compatibility ? 'cloudCompatWarn' : 'cloudOverwriteWarn';
+    if ((conflict || allData.cloudSyncNeedsChoice && allData.autoSync || allData.cloudSyncPending?.paused) &&
+        !await confirmConfiguration(i18n(title), [i18n(warning)], title)) {
+      setOperationStatus('cloudOperationStatus', i18n('cloudUploadCanceled'), 'warning'); return;
     }
     showToast(i18n('msgUploading'));
-    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD', accountRevision, ...(conflict && { conflictId: conflict.id }) });
+    const result = await cloudRequest({ type: 'MANUAL_SYNC_UPLOAD', accountRevision, ...(conflict && { conflictId: conflict.id }),
+      ...(compatibility && { davCompatibility: true }) });
     if (!result) return;
     if (result.time) updateSyncUI(result.time);
     showToast(i18n('msgUploadSuccess'), { target: 'cloudOperationStatus' });
@@ -1791,6 +1817,11 @@ function initSyncModule() {
   });
   $('#compareCloudBtn').onclick = () => startCloudAction(restore);
   $('#overwriteCloudBtn').onclick = () => startCloudAction(upload);
+  $('#compatCloudBtn').onclick = () => {
+    if (Object.keys(readSyncDrafts()).length) return showToast(i18n('msgDraftsUnsaved'));
+    // A generic retry must never repeat a compatibility write.
+    return startCloudAction(() => { lastCloudAction = null; return upload(true); });
+  };
   $('#cloudUploadBtn').onclick = () => startCloudAction(upload);
   $('#cloudDownloadBtn').onclick = () => startCloudAction(restore);
   if (undo) undo.onclick = () => {
@@ -1813,6 +1844,8 @@ function startCloudAction(action) {
 function renderCloudChoice() {
   const conflict = allData.cloudSyncConflict;
   $('#cloudConflictBox').hidden = !conflict;
+  $('#cloudConflictText').textContent = i18n(cloudConflictKey(conflict?.reason));
+  $('#compatCloudBtn').hidden = !cloudCompatibilityAvailable(conflict);
   $('#overwriteCloudBtn').hidden = !!conflict?.version?.unknown;
   const health = $('#cloudHealth');
   const message = allData.cloudSyncPending?.paused ? 'cloudHeld' : allData.cloudSyncFailure && allData.cloudSyncPending ? 'cloudRetryLater' :
@@ -1821,7 +1854,7 @@ function renderCloudChoice() {
   health.textContent = message ? i18n(message) : '';
   $('#clearCloudSecretBtn').hidden = !allData[allData.syncProvider === 'webdav' ? 'davPass' : 'gitToken'];
   const notice = $('#cloudChoiceNotice');
-  if (notice) notice.hidden = !(allData.autoSync && allData.cloudSyncNeedsChoice);
+  if (notice) notice.hidden = !!conflict || !(allData.autoSync && allData.cloudSyncNeedsChoice);
 }
 
 function refreshCloudMetadata(changes, area) {
@@ -1899,7 +1932,7 @@ async function cloudRequest(message) {
   }
   const code = result && (result.timeout ? 'timeout' : result.error) || 'internal_error';
   const keys = {
-    config_changed: 'msgConfigurationChanged', cloud_conflict: 'cloudConflict',
+    config_changed: 'msgConfigurationChanged', cloud_conflict: cloudConflictKey(result?.reason),
     invalid_backup: 'msgInvalidBackup', unsupported_backup_version: 'msgUnsupportedBackupVersion',
     preview_expired: 'msgRestorePreviewExpired', restore_modified: 'msgRestorePreviewStale',
     undo_unavailable: 'msgRestoreUndoUnavailable', invalid_rules: 'msgInvalidRules', invalid_server: 'msgInvalidServer',

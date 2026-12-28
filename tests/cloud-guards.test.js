@@ -366,3 +366,135 @@ test('an unchanged old WebDAV response cannot acknowledge a revision-bound overw
   const a = await device(t, remote, { cloudSyncNeedsChoice: true });
   await conflict(a.service.upload(1), a); assert.ok(!a.data.lastSyncTime);
 });
+
+// A DAV server can advertise a strong ETag yet reject all If-Match PUTs.
+// Only a separate manual confirmation may use a content-checked write.
+function rejectingDav(status = 412) {
+  const remote = dav(backup('original.example'));
+  const base = remote.fetch;
+  remote.fetch = async (url, options) => {
+    if (options.method === 'PUT' && options.headers['If-Match'] && !remote.allowMatch) {
+      remote.calls.push({ method: 'PUT', headers: options.headers });
+      if (remote.rotate) remote.replace(JSON.parse(remote.text));
+      return response(status);
+    }
+    if (options.method === 'PUT' && remote.noOp) return response(204);
+    return base(url, options);
+  };
+  return remote;
+}
+
+for (const status of [409, 412]) test(`DAV ${status}: only a separate confirmation can write without If-Match; verify bytes and resume guarded uploads`, async t => {
+  const remote = rejectingDav(status);
+  remote.rotate = status === 412;
+  const a = await device(t, remote, { cloudSyncNeedsChoice: true, cloudSyncPending: { id: 'edit' },
+    gfwlistUrl: 'https://example.org/sub?key=fixture-private', proxyCredentials: [{ password: 'local-only' }] });
+  const first = await conflict(a.service.upload(1), a);
+  assert.equal(a.data.cloudSyncConflict.reason, 'dav_condition_' + status);
+  assert.equal(remote.writes, 0); assert.equal(a.data.cloudSyncNeedsChoice, true);
+  const second = await conflict(a.service.upload(1, first), a);
+  assert.equal(remote.writes, 0);
+  assert.ok(remote.calls.filter(c => c.method === 'PUT').every(c => c.headers['If-Match']));
+  const calls = remote.calls.length;
+  await a.service.flushAuto();
+  await conflict(a.service.upload(1, first, true), a);
+  await assert.rejects(a.service.upload(undefined, second, true), { code: 'config_changed' });
+  assert.equal(remote.calls.length, calls);
+  await a.service.upload(1, second, true);
+  assert.deepEqual(remote.calls.slice(-3).map(c => c.method), ['GET', 'PUT', 'GET']);
+  assert.equal(remote.calls.at(-2).headers['If-Match'], undefined);
+  assert.equal(remote.writes, 1); assert.deepEqual(JSON.parse(remote.text).userRules, ['local.example']);
+  assert.doesNotMatch(remote.text, /fixture-private|local-only|local-dav|cloudSyncConflict/);
+  assert.equal(a.data.cloudSyncBaseline.digest, hash(remote.text)); assert.equal(a.data.cloudSyncBaseline.etag, remote.tag);
+  assert.equal(a.data.cloudSyncNeedsChoice, false); assert.equal(a.data.cloudSyncConflict, null);
+  assert.equal(a.data.cloudSyncPending, undefined); assert.ok(a.data.lastSyncTime);
+  await assert.rejects(a.service.upload(1, second, true), { code: 'config_changed' });
+  remote.allowMatch = true;
+  const previousTag = remote.tag;
+  await a.edit('userRules', ['next.example']); await a.service.flushAuto();
+  assert.equal(remote.calls.at(-1).headers['If-Match'], previousTag); assert.equal(remote.writes, 2);
+});
+
+test('DAV compatibility never writes over changed or deleted content and never accepts an ordinary conflict ID', async t => {
+  for (const other of [backup('another-device.example'), null]) {
+    const remote = rejectingDav(); const a = await device(t, remote, { cloudSyncNeedsChoice: true });
+    const old = await conflict(a.service.upload(1), a); remote.replace(other);
+    const fresh = await conflict(a.service.upload(1, old, true), a);
+    assert.notEqual(old, fresh); assert.equal(a.data.cloudSyncConflict.reason, undefined);
+    await assert.rejects(a.service.upload(1, fresh, true), { code: 'config_changed' });
+    assert.equal(remote.writes, 0); assert.equal(remote.text, other && JSON.stringify(other));
+  }
+});
+
+test('DAV compatibility stops on account, conflict or local edits during preflight, consumes stale consent', async t => {
+  for (const change of [{ cloudAccountRevision: 2 }, { cloudSyncConflict: null }, { userRules: ['edited.example'] }]) {
+    const remote = rejectingDav(); const a = await device(t, remote, { cloudSyncNeedsChoice: true });
+    const id = await conflict(a.service.upload(1), a);
+    remote.hook = method => { if (method === 'GET') Object.assign(a.data, change); };
+    await assert.rejects(a.service.upload(1, id, true), { code: 'config_changed' });
+    assert.equal(remote.writes, 0); assert.notEqual(a.data.cloudSyncConflict?.id, id);
+  }
+});
+
+test('DAV compatibility checks actual server contents after success; failed reads and no-op responses do not clear pending edits', async t => {
+  for (const failure of ['no-op', 'read', 'changed']) {
+    const remote = rejectingDav(); const a = await device(t, remote, { cloudSyncNeedsChoice: true, cloudSyncPending: { id: 'pending' } });
+    const id = await conflict(a.service.upload(1), a);
+    remote.noOp = failure === 'no-op';
+    remote.hook = method => {
+      if (method !== 'GET' || !remote.writes) return;
+      if (failure === 'read') throw new Error('offline');
+      if (failure === 'changed') remote.replace(backup('other-writer.example'));
+    };
+    await conflict(a.service.upload(1, id, true), a);
+    assert.equal(a.data.cloudSyncConflict.reason, 'dav_unverified');
+    assert.equal(a.data.cloudSyncConflict.version.unknown, failure === 'read' ? true : undefined);
+    assert.ok(a.data.cloudSyncPending); assert.ok(a.data.cloudSyncNeedsChoice);
+    assert.ok(!a.data.lastSyncTime); assert.ok(!a.data.cloudSyncBaseline);
+    assert.equal(remote.writes, failure === 'no-op' ? 0 : 1);
+  }
+});
+
+test('DAV compatibility consumes an in-flight confirmation on a network failure and blocks duplicate submissions', async t => {
+  const remote = rejectingDav(); const a = await device(t, remote, { cloudSyncNeedsChoice: true });
+  const id = await conflict(a.service.upload(1), a); let attempts = 0;
+  remote.hook = method => { if (method === 'PUT') { attempts++; throw new Error('offline'); } };
+  const outcomes = await Promise.allSettled([a.service.upload(1, id, true), a.service.upload(1, id, true)]);
+  assert.equal(outcomes[0].reason.message, 'offline'); assert.equal(outcomes[1].reason.code, 'cloud_conflict');
+  assert.notEqual(a.data.cloudSyncConflict.id, id); assert.equal(attempts, 1); assert.equal(remote.writes, 0);
+});
+
+test('DAV failed creation and plain write rejection do not enable compatibility mode', async t => {
+  for (const initial of [null, backup('initial.example')]) {
+    const remote = dav(initial, false); const fetch = remote.fetch;
+    remote.fetch = (url, options) => options.method === 'PUT' ? response(409) : fetch(url, options);
+    const a = await device(t, remote, { cloudSyncNeedsChoice: true });
+    const id = await conflict(a.service.upload(1), a);
+    assert.equal(a.data.cloudSyncConflict.reason, 'dav_write_409');
+    await assert.rejects(a.service.upload(1, id, true), { code: 'config_changed' });
+    assert.equal(remote.writes, 0);
+  }
+});
+
+test('DAV missing ETag after a conditional rejection cannot silently downgrade ordinary or scheduled writes', async t => {
+  const remote = rejectingDav(412); const fetch = remote.fetch; let omitTag = false;
+  remote.fetch = async (url, options) => {
+    const result = await fetch(url, options);
+    if (result.status === 412) omitTag = true;
+    if (omitTag) result.headers.get = () => null;
+    return result;
+  };
+  const a = await device(t, remote, { cloudSyncNeedsChoice: true });
+  const id = await conflict(a.service.upload(1), a);
+  assert.equal(a.data.cloudSyncConflict.version.requireMatch, true);
+  const next = await conflict(a.service.upload(1, id), a);
+  assert.equal(a.data.cloudSyncConflict.reason, 'dav_validator_lost'); assert.equal(remote.writes, 0);
+  await a.service.upload(1, next, true); assert.equal(remote.writes, 1);
+  assert.equal(a.data.cloudSyncBaseline.requireMatch, true);
+  await a.edit('userRules', ['next.example']);
+  const pending = await conflict(a.service.flushAuto(), a);
+  assert.equal(remote.writes, 1); assert.ok(a.data.cloudSyncPending);
+  omitTag = false; remote.allowMatch = true; const expected = remote.tag;
+  await a.service.upload(1, pending); assert.equal(remote.writes, 2);
+  assert.equal(remote.calls.at(-1).headers['If-Match'], expected);
+});

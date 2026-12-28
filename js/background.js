@@ -472,12 +472,12 @@ chrome.runtime.onMessage.addListener((m, s, sendResponse) => {
   } else if (m.type === 'UPDATE_ICON') {
     updateIconForActiveTab();
   } else if (m.type === 'MANUAL_SYNC_UPLOAD') {
-    performCloudUpload(m.accountRevision, m.conflictId)
+    performCloudUpload(m.accountRevision, m.conflictId, m.davCompatibility === true)
       .then(t => sendResponse(t ? { success: true, time: t } : { success: false, error: 'config_changed' }))
       .catch(e => {
         const code = e && e.code || 'cloud_failed';
         PSL.error('background', 'Manual sync upload failed', code);
-        sendResponse({success:false, error:code});
+        sendResponse({ success: false, error: code, ...(code === 'cloud_conflict' && e.reason && { reason: e.reason }) });
       });
     return true; 
   } else if (m.type === 'MANUAL_SYNC_PREVIEW') {
@@ -811,7 +811,7 @@ function notifyCloudConfigurationChange(changes) {
   return getCloudSyncService().changed(changes).catch(error =>
     PSL.warn('background', 'Cloud pending state failed', error && error.code || 'storage_failed'));
 }
-function performCloudUpload(revision, conflictId) { return getCloudSyncService().upload(revision, conflictId); }
+function performCloudUpload(revision, conflictId, compatibility) { return getCloudSyncService().upload(revision, conflictId, compatibility); }
 function performCloudPreview(revision) { return getCloudSyncService().preview(revision); }
 function performCloudDownload(previewId, revision) { return getCloudSyncService().apply(previewId, revision); }
 function performCloudUndo(receiptId, revision) { return getCloudSyncService().undo(receiptId, revision); }

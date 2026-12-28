@@ -1,5 +1,17 @@
 # 更新说明 / Changelog
 
+## v7.18.1 — 2026-12-28
+
+### 中文
+
+- 区分 WebDAV 真实内容冲突与服务器拒绝条件写入（409/412）。有冲突时不再同时显示首次上传提示，取消上传不再误报取消恢复。
+- 对已知备份，条件写被拒且回读内容未变时，可单独确认“兼容覆盖一次”。写前重新比对，写后核验内容；自动上传和普通重试不会使用该授权。请先暂停其他设备的上传，避免比对与写入之间的并发覆盖。
+
+### English
+
+- Distinguish WebDAV content conflicts from rejected conditional writes (409/412). Avoid conflicting setup prompts and correctly label canceled uploads.
+- If a conditional write is rejected but the known backup is unchanged, an explicit one-time compatibility overwrite can recheck content before writing and verify it afterwards. Automatic uploads and ordinary retries do not use this permission. Pause other devices first: comparison and writing are not atomic.
+
 ## v7.18.0 — 2026-12-25
 
 ### 中文

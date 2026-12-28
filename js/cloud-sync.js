@@ -198,27 +198,46 @@
       if (expected.missing) return current.missing === true;
       return !!expected.digest && expected.digest === current.digest && expected.gistDigest === current.gistDigest;
     }
-    async function uploadNetwork(config, backup, automatic, expected, signal, boundRequest) {
+    // A rejected If-Match is not proof of a remote edit. Keep automatic
+    // writes guarded; only a new, explicit user action may request one
+    // digest-checked PUT against a known existing representation.
+    function canUseCompatibility(conflict) {
+      return ['dav_condition_409', 'dav_condition_412', 'dav_validator_lost'].includes(conflict?.reason) &&
+        !!conflict.version?.digest && !!(conflict.version.etag || conflict.version.requireMatch) &&
+        !conflict.version.missing && !conflict.version.unknown;
+    }
+    async function uploadNetwork(config, backup, automatic, expected, signal, boundRequest, compatibility) {
       const content = JSON.stringify(backup, null, 2);
       if (new TextEncoder().encode(content).length > MAX_BYTES) fail('backup_too_large');
       const hash = await digest(content);
       const target = config.syncProvider === 'webdav' ? dav(config) : null;
       let current = expected; let gistId;
-      if (target) await request(target.base, { method: 'MKCOL', headers: target.headers }, signal, [403, 405, 501]);
+      // Do not downgrade a previously protected resource just because the
+      // server stopped returning validators after rejecting a conditional PUT.
+      const protect = version => target && !version.etag && !version.missing &&
+        (expected?.etag || expected?.requireMatch || current?.etag || current?.requireMatch)
+        ? { ...version, requireMatch: true } : version;
+      if (target && !compatibility) await request(target.base, { method: 'MKCOL', headers: target.headers }, signal, [403, 405, 501]);
       // Legacy unversioned automatic jobs may only create, never replace.
       // For known accounts probe first, even on DAV servers without validators.
       const legacy = config.cloudAccountRevision === undefined && config[CHOICE] === undefined && !config.lastSyncTime;
       const firstChoice = !automatic && (config[CHOICE] === true || legacy);
       if (target && !expected && automatic && legacy) current = { missing: true };
-      else if (!target || !expected?.etag) {
+      else if (compatibility || !target || !expected?.etag) {
         ({ version: current, gistId } = await downloadNetwork(config, signal));
+        current = protect(current);
         if (expected ? !sameVersion(expected, current) : !firstChoice && !current.missing) return { conflict: current };
+        if (!compatibility && current.requireMatch) return { conflict: current, reason: 'dav_validator_lost' };
       }
       // A change of destination, consent or direction while probing must not
       // turn into a write. Do not hold the configuration lease over the wire.
-      const latest = await read([...AUTO, ...ACCOUNT, PRIVATE]);
+      const latest = await read([...AUTO, ...ACCOUNT, PRIVATE, ...(compatibility ? CORE : [])]);
       if (!sameAccount(config, latest) || config[CHOICE] !== latest[CHOICE] || config[PRIVATE] !== latest[PRIVATE] ||
           (automatic && !canAuto(latest))) fail('config_changed');
+      if (compatibility) {
+        if (!same(config[CONFLICT], latest[CONFLICT]) || CORE.some(key => !same(config[key], latest[key]))) fail('config_changed');
+        if (signal.aborted) fail('network_timeout');
+      }
       if (!target) {
         const body = { description: 'ProxySwitch Configuration Backup', public: false, files: { [FILE]: { content } } };
         const response = await request('https://api.github.com/gists' + (gistId ? '/' + gistId : ''),
@@ -228,14 +247,29 @@
         if (typeof created?.id !== 'string' || !/^[a-f0-9]+$/i.test(created.id)) fail('invalid_service_response');
         return { digest: hash, gistDigest: await digest(created.id), etag: null };
       }
-      const condition = current.missing ? { 'If-None-Match': '*' } : current.etag ? { 'If-Match': current.etag } : {};
+      const condition = current.missing ? { 'If-None-Match': '*' } : !compatibility && current.etag ? { 'If-Match': current.etag } : {};
       const response = await request(target.base + FILE, { method: 'PUT', headers: { ...target.headers,
         ...condition, 'Content-Type': 'application/json' }, body: content }, signal, [409, 412]);
       if (!response.ok) {
         // A failed precondition never authorizes an unconditional retry. If
         // the follow-up GET fails, pause even though there is no version yet.
-        try { return { conflict: (await downloadNetwork(config, signal)).version }; }
-        catch (_) { return { conflict: { unknown: true } }; }
+        let observed;
+        try { observed = protect((await downloadNetwork(config, signal)).version); }
+        catch (_) { return { conflict: protect({ unknown: true }) }; }
+        if (sameVersion(current, observed)) {
+          const guarded = condition['If-Match'] && observed.digest;
+          return { conflict: observed, reason: guarded ? 'dav_condition_' + response.status : 'dav_write_' + response.status };
+        }
+        return { conflict: observed };
+      }
+      if (compatibility) {
+        // The server may acknowledge a no-op. Never advance the baseline or
+        // resume scheduled backups until we have read back the exact bytes.
+        let observed;
+        try { observed = protect((await downloadNetwork(config, signal)).version); }
+        catch (_) { return { conflict: protect({ unknown: true }), reason: 'dav_unverified' }; }
+        if (observed.digest !== hash) return { conflict: observed, reason: 'dav_unverified' };
+        return observed;
       }
       const etag = strongTag(response);
       // A 200 with the old representation can be a gateway acknowledging a
@@ -302,16 +336,16 @@
         if (canAuto(settings)) scheduleAuto();
       });
     }
-    async function manualUpload(expectedRevision, conflictId) {
+    async function manualUpload(expectedRevision, conflictId, compatibility = false) {
       // Bind the click to its original destination before waiting behind network work.
       const requested = await read(ACCOUNT);
       checkRevision(requested, expectedRevision);
-      return serialize(() => upload(false, requested, conflictId, expectedRevision !== undefined));
+      return serialize(() => upload(false, requested, conflictId, expectedRevision !== undefined, compatibility === true));
     }
-    function conflictError(id) {
-      throw Object.assign(new Error('cloud_conflict'), { code: 'cloud_conflict', conflictId: id });
+    function conflictError(id, reason) {
+      throw Object.assign(new Error('cloud_conflict'), { code: 'cloud_conflict', conflictId: id, reason });
     }
-    async function upload(automatic, requested, conflictId, boundRequest) {
+    async function upload(automatic, requested, conflictId, boundRequest, compatibility = false) {
       const config = await read([...CORE, ...AUTO, ...ACCOUNT, PRIVATE, BASELINE, 'lastSyncTime']);
       if (requested && !sameAccount(requested, config)) fail('config_changed');
       // Read the guard, preview, account and backup contents from one snapshot
@@ -319,8 +353,10 @@
       if (automatic && !canAuto(config)) return;
       const marker = config[DIRTY];
       const conflict = scoped(config, CONFLICT);
-      if (conflict && conflict.id !== conflictId) conflictError(conflict.id);
+      if (conflict && conflict.id !== conflictId) conflictError(conflict.id, conflict.reason);
       if (!conflict && conflictId !== undefined) fail('config_changed');
+      if (compatibility && (automatic || !boundRequest || !conflictId || config.syncProvider !== 'webdav' ||
+          !canUseCompatibility(conflict))) fail('config_changed');
       const expected = conflict ? conflict.version : scoped(config, BASELINE);
       // An unconfigured device can still back up rules, but must not export
       // instructions to clear the destination's servers or a dangling ID.
@@ -337,18 +373,31 @@
         proxyFallbackDirect: config.proxyFallbackDirect !== false,
         ruleAnnotations: configuration.exportPermanentAnnotations(config.ruleAnnotations, config) }),
         backupVer: 5, updatedAt: new Date(now()).toISOString() };
-      const result = await network(signal => uploadNetwork(config, backup, automatic, expected, signal, boundRequest));
+      if (compatibility) {
+        // Consume the confirmation even if a network request then fails. A
+        // queued duplicate from another tab must not replay this permission.
+        await mutateConfiguration(async () => {
+          const live = await read([...ACCOUNT, CONFLICT, PRIVATE, CHOICE]);
+          if (!sameAccount(config, live) || !same(live[CONFLICT], conflict) || live[PRIVATE] !== config[PRIVATE] ||
+              live[CHOICE] !== config[CHOICE]) fail('config_changed');
+          config[CONFLICT] = { ...conflict, id: uuid() };
+          await write({ [CONFLICT]: config[CONFLICT] });
+        });
+      }
+      const result = await network(signal => uploadNetwork(config, backup, automatic, expected, signal, boundRequest, compatibility));
       const time = new Date(now()).toLocaleString();
       return mutateConfiguration(async () => {
         const latest = await read([...AUTO, ...ACCOUNT]);
         // A completed request for a previous account must not choose upload
         // for a newly saved account or clear its pending edits.
-        if (!sameAccount(config, latest) || config[CHOICE] !== latest[CHOICE]) return null;
+        if (!sameAccount(config, latest) || config[CHOICE] !== latest[CHOICE] ||
+            (compatibility && !same(config[CONFLICT], latest[CONFLICT]))) return null;
         const accountRevision = revision(config);
         if (result.conflict) {
           const id = uuid();
-          await write({ [CONFLICT]: { id, accountRevision, detectedAt: now(), version: result.conflict } });
-          conflictError(id);
+          await write({ [CONFLICT]: { id, accountRevision, detectedAt: now(), version: result.conflict,
+            ...(result.reason && { reason: result.reason }) } });
+          conflictError(id, result.reason);
         }
         const completed = { cloudSyncFailure: null, lastSyncTime: time, [BASELINE]: { ...result, accountRevision }, [CONFLICT]: null,
           ...(!automatic && { [CHOICE]: false, [PREVIEW]: null }) };

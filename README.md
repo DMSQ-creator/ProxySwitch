@@ -164,6 +164,7 @@ ProxySwitch/
 - **已保存**表示本机配置已写入。**已应用**表示 Chrome 读回的完整 PAC 或固定代理与配置一致，不代表代理可达或出口 IP 已改变。未确认时点击重试；如由策略或其他扩展控制，先检查控制权。直连和系统模式不使用分流规则。
 - JSON 规则文件上限 8 MiB，单列表合并后最多 10 万条。格式错误时整包拒绝。导入前会提示前导点修正；旧条目须在规则页单独确认迁移。备注冲突时先整理备注。
 - 备份密码框留空保留原值，使用清除按钮删除；更换 WebDAV 地址请重填密码。默认不上传带参数、片段或非公开路径的订阅地址，需要时在备份设置中单独允许。旧备份不会自动清除；如曾上传密钥，请检查历史版本并轮换。
+- **WebDAV 反复提示冲突：** 先预览差异，保留所需的云端副本。若服务拒绝条件写入（409/412）但内容未变，或不再返回可靠的版本标记，暂停其他设备上传，确认本机配置正确，再点“兼容覆盖一次”。仅本次不带版本条件写入；写前再比对，写后回读核验。两次操作间仍可能发生并发覆盖。未核实时先预览，不要反复点击。普通上传和自动任务不会沿用本次授权。
 - 远端已改变时暂停上传。先预览，选择恢复，或确认以本机覆盖当前远端版本。不会自动合并。WebDAV 强 ETag 支持条件写；无强 ETag 或 GitHub Gist 只能写前比对，无法消除同时写入的窗口。部分恢复未涉及的待上传字段保留并暂停，确认后再手动上传。撤销恢复也不会马上反写云端，可在下一次编辑或手动上传时继续。恢复换源会关闭自动更新，核对新来源后再手动开启。撤销只针对指定记录，不找回已清除的密码。
 - 大型 PAC 按需生成，更新订阅前估算容量；空间不足时不会为了更新而丢掉上一版。容量仍受 Chrome 配额和其他配置占用影响。
 
@@ -411,6 +412,7 @@ Use three-part versions: feature releases such as `7.16.0` and `7.17.0`, and mai
 - **Saved** means a local write succeeded. **Applied** means Chrome returned the expected PAC or fixed proxy. It does not verify connectivity or the exit IP. Retry an unconfirmed application or check policy/extension ownership. Direct and System modes do not use routing rules.
 - JSON imports are limited to 8 MiB and 100,000 entries per merged list. Invalid input rejects the whole file. Review leading-dot changes on import; migrate existing entries separately and resolve note collisions first.
 - Blank backup password fields keep stored secrets; use the clear button to remove them. Re-enter the password for a new WebDAV address. Subscription URLs with parameters, fragments or non-public paths require opt-in. Old backups are not scrubbed: check their history and rotate any exposed keys.
+- **Repeated WebDAV conflicts:** Preview the differences and keep any remote copy you need. If a conditional write is rejected (409/412) with unchanged content or a reliable version tag disappears, pause uploads on other devices. Check your local settings before choosing **One-time compatibility overwrite**. This rechecks the file, writes without a version condition once and verifies the result. Concurrent changes between comparison and write can be lost. If verification fails, preview the remote file before trying again. Ordinary and scheduled uploads never reuse that permission.
 - If the remote file changes, uploads pause. Preview and restore, or explicitly replace the detected version. No automatic merge. Strong WebDAV ETags support conditional writes; Gist and servers without strong validators have a race between comparison and write. Pending fields outside a partial restore stay on hold until explicit upload. Undo does not immediately write back; a new edit or manual upload can resume previous work. Restoring a different source disables automatic updates; review before re-enabling. Undo targets one restore and cannot retrieve deleted passwords.
 - Large PAC scripts are generated on demand. Subscription updates check available space and do not discard rollback data to fit an update. Actual capacity depends on Chrome quotas and other settings.
 

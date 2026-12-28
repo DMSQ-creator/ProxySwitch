@@ -1295,3 +1295,27 @@ test('acknowledged server saves with unconfirmed settings never claim the route 
     assert.equal(page.element('serverOperationStatus').textContent, 'popServerApplyPending');
   }
 });
+
+test('WebDAV compatibility requires its own confirmation, never a normal upload, cancel or generic retry', async () => {
+  const entry = { id: 'specific', accountRevision: 3, reason: 'dav_condition_412', version: { digest: 'fixture', etag: '"v1"' } };
+  const page = harness({ dialog: true, data: { autoSync: true, syncProvider: 'webdav', cloudAccountRevision: 3,
+    cloudSyncConflict: entry, cloudSyncNeedsChoice: true }, reply: () => ({ success: false, error: 'cloud_conflict', reason: entry.reason }) });
+  page.run('initSyncModule(); renderAll()'); const dialog = page.element('configurationPreview');
+  dialog.showModal = () => { dialog.open = true; }; dialog.close = () => { dialog.open = false; };
+  assert.equal(page.element('cloudChoiceNotice').hidden, true);
+  assert.equal(page.element('compatCloudBtn').hidden, false);
+  const cancel = page.element('compatCloudBtn').click(); await page.flush();
+  assert.equal(dialog.open, true); assert.equal(page.element('configurationPreviewText').textContent, 'cloudCompatWarn');
+  page.element('configurationPreviewCancel').onclick(); await cancel;
+  assert.equal(page.calls.length, 0);
+  const normal = page.element('cloudUploadBtn').click(); await page.flush();
+  page.element('configurationPreviewConfirm').onclick(); await normal;
+  assert.equal(page.calls[0].davCompatibility, undefined);
+  const compat = page.element('compatCloudBtn').click(); await page.flush();
+  page.element('configurationPreviewConfirm').onclick(); await compat;
+  assert.deepEqual(page.calls[1], { type: 'MANUAL_SYNC_UPLOAD', accountRevision: 3, conflictId: 'specific', davCompatibility: true });
+  assert.equal(page.element('cloudRetryBtn').hidden, true);
+  await page.element('cloudRetryBtn').click(); assert.equal(page.calls.length, 2);
+  page.run("refreshCloudMetadata({cloudSyncConflict:{newValue:{id:'other',accountRevision:4,reason:'dav_condition_412',version:{etag:'new',digest:'d'}}}},'local')");
+  assert.equal(page.element('compatCloudBtn').hidden, true);
+});
